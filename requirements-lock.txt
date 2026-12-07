@@ -20,7 +20,7 @@ starlette==1.10.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 urllib3==2.8.0
-uvicorn==0.54.0
+uvicorn==0.55.0
 webencodings==0.6.1
 mutagen==1.48.1
 yt-dlp[default]==2026.11.23
