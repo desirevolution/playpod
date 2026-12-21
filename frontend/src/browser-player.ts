@@ -1,7 +1,12 @@
+import type {
+  PlaybackCommand,
+  PlaybackController,
+  QueueAdded,
+} from "./playback.ts";
 import { t, localeTag } from "./i18n.ts";
 import type { Episode, PlayerState } from "./types";
 
-type Request = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
+import type { ApiRequest } from "./api.ts";
 type Source = {
   episode: Episode;
   url: string;
@@ -15,9 +20,9 @@ const newPlaybackId = () =>
   ).join("");
 
 /** Device-local playback. No MPD state, queue or timer endpoints are called. */
-export class BrowserPlayer {
+export class BrowserPlayer implements PlaybackController {
   audio: HTMLAudioElement;
-  request: Request;
+  request: ApiRequest;
   storage: Pick<Storage, "getItem" | "setItem">;
   changed: () => void;
   active = true;
@@ -60,7 +65,7 @@ export class BrowserPlayer {
     playback_id?: string;
   } = {};
   constructor(
-    request: Request,
+    request: ApiRequest,
     changed: () => void,
     audio: HTMLAudioElement = new Audio(),
     storage?: Pick<Storage, "getItem" | "setItem">,
@@ -158,16 +163,18 @@ export class BrowserPlayer {
     this.interval = setInterval(() => this.tick(), 250);
     if (typeof navigator !== "undefined" && navigator.mediaSession) {
       for (const [name, path] of [
-        ["play", "playback/play"],
-        ["pause", "playback/pause"],
-        ["nexttrack", "playback/next"],
+        ["play", "play"],
+        ["pause", "pause"],
+        ["nexttrack", "next"],
       ] as const)
         try {
           navigator.mediaSession.setActionHandler(name, () => {
             if (!this.active) return;
-            void this.command(path, "POST", { timer: "preserve" }).catch(
-              () => {},
-            );
+            void this.execute(
+              path === "play"
+                ? { kind: "play", timer: "preserve" }
+                : { kind: path },
+            ).catch(() => {});
           });
         } catch {}
     }
@@ -597,31 +604,29 @@ export class BrowserPlayer {
       this.save();
     }
   }
-  handles(path: string) {
-    return /^(state$|playback\/|episodes\/play$|seek$|volume(?:\/adjust)?$|mode(?:\/toggle)?$|timer(?:\/extend)?$|queue(?:\/|$))/.test(
-      path,
-    );
+  async getState(): Promise<PlayerState> {
+    return this.snapshot();
   }
-  async command(
-    path: string,
-    method = "GET",
-    body: unknown = {},
-  ): Promise<unknown> {
-    const b = body as {
-      timer?: "keep" | "default" | "preserve";
-      episode_id: number;
-      from_start: boolean;
-      position_seconds?: number;
-      offset_seconds?: number;
-      value: number;
-      delta: number;
-      minutes: number;
-      favorites_only: boolean;
-      ids: number[];
-      revision: number;
-    };
-    if (path === "state") return this.snapshot();
-    if (path === "playback/sleep") {
+
+  async enqueue(episodeId: number): Promise<QueueAdded> {
+    const added = !this.queue.some((e) => e.id === episodeId);
+    if (added) {
+      if (this.queue.length >= 200)
+        throw new Error(t("Maximal 200 Einträge pro Browserqueue"));
+      const ep = await this.request<Episode>("episodes/" + episodeId);
+      if (ep.source_type === "web")
+        await this.request(`episodes/${ep.id}/download`, "POST");
+      this.queue = [...this.queue, ep];
+      this.revision++;
+      this.undo = null;
+    }
+    this.save();
+    this.changed();
+    return { added, state: this.snapshot() };
+  }
+
+  async execute(c: PlaybackCommand): Promise<PlayerState> {
+    if (c.kind === "sleep") {
       const before = {
         seconds: this.seconds,
         left: this.left,
@@ -643,7 +648,7 @@ export class BrowserPlayer {
       this.changed();
       return this.snapshot();
     }
-    if (path === "playback/normal") {
+    if (c.kind === "normal") {
       this.pause();
       this.seconds = this.left = 0;
       this.whenQueueEmpty = "stop";
@@ -651,18 +656,18 @@ export class BrowserPlayer {
       this.changed();
       return this.snapshot();
     }
-    if (path === "episodes/play") {
+    if (c.kind === "playEpisode") {
       this.undo = null;
-      await this.start(b.episode_id, true, b.from_start);
-    } else if (path === "playback/random") {
-      this.whenQueueEmpty = b.value
+      await this.start(c.episodeId, true, c.fromStart);
+    } else if (c.kind === "random") {
+      this.whenQueueEmpty = c.enabled
         ? this.sleepDefaults.when_queue_empty
         : "stop";
-    } else if (path === "playback/next") {
-      if (b.timer === "default")
+    } else if (c.kind === "next") {
+      if (c.timer === "default")
         this.seconds = this.left = this.sleepDefaults.minutes * 60;
-      await this.next(true, b.timer === "default");
-    } else if (path === "playback/undo") {
+      await this.next(true, c.timer === "default");
+    } else if (c.kind === "undo") {
       if (!this.undo)
         throw new Error(t("Kein Überspringen zum Rückgängigmachen"));
       const old = this.undo;
@@ -670,17 +675,18 @@ export class BrowserPlayer {
       this.queue = old.queue;
       this.undo = null;
       this.revision++;
-    } else if (path === "playback/pause") this.pause();
-    else if (path === "playback/play") await this.play(b.timer !== "preserve");
-    else if (path === "playback/toggle") {
-      if (this.audio.paused) await this.play(b.timer !== "preserve");
+    } else if (c.kind === "pause") this.pause();
+    else if (c.kind === "play") await this.play(c.timer !== "preserve");
+    else if (c.kind === "toggle") {
+      if (this.audio.paused) await this.play(c.timer !== "preserve");
       else this.pause();
-    } else if (path === "seek") {
+    } else if (c.kind === "seek" || c.kind === "seekBy") {
       const value =
-        b.position_seconds ??
-        (this.prepared && !this.pendingSeek
-          ? this.audio.currentTime
-          : this.position) + (b.offset_seconds || 0);
+        c.kind === "seek"
+          ? c.position
+          : (this.prepared && !this.pendingSeek
+              ? this.audio.currentTime
+              : this.position) + c.offset;
       this.position = Math.max(
         0,
         Math.min(this.current?.duration || Infinity, value),
@@ -688,56 +694,43 @@ export class BrowserPlayer {
       if (this.prepared) this.audio.currentTime = this.position;
       this.lastTime = this.position;
       this.report();
-    } else if (path === "volume" || path === "volume/adjust")
+    } else if (c.kind === "volume" || c.kind === "volumeBy")
       this.audio.volume = Math.max(
         0,
         Math.min(
           1,
-          path === "volume" ? b.value / 100 : this.audio.volume + b.delta / 100,
+          c.kind === "volume"
+            ? c.value / 100
+            : this.audio.volume + c.delta / 100,
         ),
       );
-    else if (path === "timer") {
-      this.seconds = b.minutes * 60;
+    else if (c.kind === "timer") {
+      this.seconds = c.minutes * 60;
       this.left = this.seconds;
-    } else if (path === "timer/extend") {
+    } else if (c.kind === "extend") {
       if (!this.seconds) throw new Error(t("Sleep-Timer ist ausgeschaltet"));
-      this.left += (b.minutes || 5) * 60;
-    } else if (path === "mode" || path === "mode/toggle")
-      this.favorites = path === "mode" ? b.favorites_only : !this.favorites;
-    else if (path === "queue" && method === "POST") {
-      const added = !this.queue.some((e) => e.id === b.episode_id);
-      if (added) {
-        if (this.queue.length >= 200)
-          throw new Error(t("Maximal 200 Einträge pro Browserqueue"));
-        const ep = await this.request<Episode>("episodes/" + b.episode_id);
-        if (ep.source_type === "web")
-          await this.request(`episodes/${ep.id}/download`, "POST");
-        this.queue = [...this.queue, ep];
-        this.revision++;
-        this.undo = null;
-      }
-      this.save();
-      this.changed();
-      return { added, state: this.snapshot() };
-    } else if (path === "queue" && method === "DELETE") {
+      this.left += (c.minutes || 5) * 60;
+    } else if (c.kind === "favorites" || c.kind === "toggleFavorites")
+      this.favorites = c.kind === "favorites" ? c.enabled : !this.favorites;
+    else if (c.kind === "clearQueue") {
       this.queue = [];
       if (this.waiting) this.pause();
       this.revision++;
       this.undo = null;
-    } else if (path === "queue/order") {
+    } else if (c.kind === "reorder") {
       if (
-        b.revision !== this.revision ||
-        b.ids.length !== this.queue.length ||
-        new Set(b.ids).size !== this.queue.length ||
-        b.ids.some((id) => !this.queue.some((e) => e.id === id))
+        c.revision !== this.revision ||
+        c.ids.length !== this.queue.length ||
+        new Set(c.ids).size !== this.queue.length ||
+        c.ids.some((id) => !this.queue.some((e) => e.id === id))
       )
         throw new Error(t("Warteschlange wurde geändert"));
-      this.queue = b.ids.map((id) => this.queue.find((e) => e.id === id)!);
+      this.queue = c.ids.map((id) => this.queue.find((e) => e.id === id)!);
       this.revision++;
       this.undo = null;
-    } else if (path.startsWith("queue/")) {
-      const id = Number(path.split("/")[1]);
-      if (path.endsWith("/retry")) {
+    } else if (c.kind === "retry" || c.kind === "remove") {
+      const id = c.episodeId;
+      if (c.kind === "retry") {
         const e = this.queue.find((e) => e.id === id);
         if (e) {
           if (e.source_type === "web")

@@ -17,7 +17,7 @@ import requests
 
 from .feeds import web_url
 from .media import AUDIO_EXTENSIONS
-from .player import PlayerError
+from .playback_state import PlayerError
 from .ytdlp import extract
 from .activity import record
 

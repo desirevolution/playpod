@@ -828,9 +828,6 @@ dialog .check input {
     left: 200px;
     right: 20px;
   }
-  .episode-row {
-    flex-wrap: wrap;
-  }
   .episode-actions {
     margin-left: 70px;
   }

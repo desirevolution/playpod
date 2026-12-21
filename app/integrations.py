@@ -163,7 +163,7 @@ class DisabledMPD:
 
     def call(self, name, *args):
         if name not in ('stop', 'clear'):
-            from .player import PlayerError
+            from .playback_state import PlayerError
             raise PlayerError('MPD nicht konfiguriert', code='mpd_not_configured', status_code=503)
 
 

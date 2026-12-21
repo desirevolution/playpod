@@ -1,66 +1,16 @@
 """Serialized, server-side playback control. MPD I/O never runs in SQL transactions."""
-import json
 import logging
-from contextlib import contextmanager
 import threading
 import time
 import uuid
 from .activity import record
+from .playback_state import PlaybackState, SleepTimer, ReentrantPlayerLock, PlayerError, MPDUnavailable
+from .playback_queue import QueueStore, episode, random_candidates
+from .announcements import AnnouncementQueue, Speech
 from copy import deepcopy
 
 log = logging.getLogger(__name__)
-DEFAULT_TIMER_SECONDS = 15 * 60
 MPD_RECONCILE_SECONDS = 30
-
-
-class ReentrantPlayerLock:
-    """RLock with an explicit, recursion-safe escape for slow remote TTS I/O.
-
-    A player command may be nested below an API command or the MPD monitor.
-    Temporarily releasing *all* acquisitions lets another control proceed while
-    Node-RED generates speech. The caller must check its generation token after
-    the lock is reacquired before changing MPD or persisted playback state.
-    """
-
-    def __init__(self):
-        self._lock = threading.RLock()
-        self._local = threading.local()
-
-    def __enter__(self):
-        self._lock.acquire()
-        self._local.depth = getattr(self._local, 'depth', 0) + 1
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self._local.depth -= 1
-        self._lock.release()
-
-    @contextmanager
-    def released(self):
-        depth = getattr(self._local, 'depth', 0)
-        if not depth:
-            raise RuntimeError('Player lock must be held while suspending it')
-        for _ in range(depth):
-            self._local.depth -= 1
-            self._lock.release()
-        try:
-            yield
-        finally:
-            for _ in range(depth):
-                self._lock.acquire()
-                self._local.depth = getattr(self._local, 'depth', 0) + 1
-
-
-
-class PlayerError(Exception):
-    def __init__(self, message, *, code='state_conflict', status_code=409):
-        super().__init__(message)
-        self.code, self.status_code = code, status_code
-
-
-class MPDUnavailable(PlayerError):
-    def __init__(self, message):
-        super().__init__(message, code='mpd_unavailable', status_code=503)
 
 
 class Player:
@@ -68,17 +18,10 @@ class Player:
         self.db, self.mpd, self.notifications, self.clock = db, mpd, notifications, clock
         self.media = media
         self.lock = ReentrantPlayerLock()
-        self._tts_generation = 0
-        self.saved = db.get("playback", {"episode_id": None, "song_id": None, "run_active": False,
-            "timer_seconds": 0, "remaining": 0, "deadline": None, "when_queue_empty": "stop"})
-        if 'when_queue_empty' not in self.saved:
-            active = self.saved.get('run_active') or self.saved.get('intro')
-            self.saved['when_queue_empty'] = 'random_unheard' if active else 'stop'
-            if not active:
-                self.saved.update(timer_seconds=0, remaining=0, deadline=None)
+        self.runtime = PlaybackState(db, lambda: self.clock())
+        self.sleep_timer = SleepTimer(self.runtime.saved, lambda: self.clock())
+        self.queue_store = QueueStore(db)
         self.mode = db.get("favorites_only", False)
-        self.revision = db.get("queue_revision", 0)
-        self.status = {"state": "error", "elapsed": 0, "duration": 0, "volume": -1}
         self.error = "Verbindung zu MPD wird aufgebaut"
         self.last_song = {}
         self.previous_state = None
@@ -89,61 +32,52 @@ class Player:
         self.stop_event = threading.Event()
         self.thread = None
         self.monitor_wake = threading.Event()
-        self.announcement_lock = threading.Lock()
-        self.announcement_wake = threading.Event()
-        self.announcement_thread = None
-        self.announcements = db.get('announcement_jobs', [])
-        active_job = self.saved.get('intro', {}).get('announcement_id')
-        for job in self.announcements:
-            if job['state'] == 'generating':
-                job['state'] = 'queued'
-            elif job['state'] == 'playing' and job['id'] != active_job:
-                # Startup interrupted the handoff before a return context was saved.
-                job['state'] = 'queued'
-        if self.announcements:
-            self._save_announcements()
+        self.speech = Speech(lambda: self.notifications, self.lock, self.stop_event, lambda: self._read())
+        self.announcement_queue = AnnouncementQueue(db, self.saved.get('intro', {}).get('announcement_id'))
+
+    @property
+    def announcements(self):
+        return self.announcement_queue.jobs
+
+    @property
+    def announcement_lock(self):
+        return self.announcement_queue.worker_lock
+
+    @property
+    def saved(self):
+        return self.runtime.saved
 
     @property
     def status(self):
-        return self._status
+        return self.runtime.status
 
     @status.setter
     def status(self, value):
-        self._status = value
-        self.status_at = self.clock()
+        self.runtime.status = value
+
+    @property
+    def status_at(self):
+        return self.runtime.status_at
+
+    @status_at.setter
+    def status_at(self, value):
+        self.runtime.status_at = value
+
+    @property
+    def revision(self):
+        return self.queue_store.revision
 
     def _elapsed(self):
-        elapsed = self.status.get('elapsed', 0)
-        if self.status['state'] == 'play':
-            elapsed += max(0, self.clock() - self.status_at)
-        duration = self.status.get('duration', 0)
-        return min(duration, elapsed) if duration else elapsed
+        return self.runtime.elapsed()
 
     def _invalidate_tts(self):
-        """A newer playback intent always wins over an outstanding TTS request."""
-        self._tts_generation += 1
+        self.speech.invalidate()
 
     def _request_tts(self, text):
-        """Perform remote HTTP I/O without holding any nested player locks."""
-        generation = self._tts_generation
-        with self.lock.released():
-            try:
-                audio = self.notifications.title_audio(text)
-            except Exception as exc:
-                log.warning('TTS-Anfrage fehlgeschlagen (Typ: %s)', type(exc).__name__)
-                audio = None
-        return audio, generation == self._tts_generation and not self.stop_event.is_set()
+        return self.speech.request(text)
 
     def _tts_timeout(self, text, status=None):
-        """Allow full-length speech, even when the configured fallback is shorter."""
-        configured = getattr(getattr(self.notifications, 'settings', None), 'tts_playback_timeout_seconds', 120)
-        # The short configured timeout remains useful for short announcements.
-        # Long passages need an estimated floor, plus MPD's actual track duration
-        # whenever the decoder has supplied it.
-        estimated = len(text) / 8 + 30 if len(text) > 500 else 0
-        duration = (status or {}).get('duration', 0)
-        decoded = duration + 15 if duration > configured else 0
-        return max(configured, min(3600, max(estimated, decoded)))
+        return self.speech.timeout(text, status)
 
     def _checkpoint_current_mpd_position(self, expected_song):
         """Checkpoint at handoff, but never overwrite a newer external MPD source."""
@@ -162,56 +96,22 @@ class Player:
         return True
 
     def _wait_for_tts_audio(self, url):
-        """Check that MPD really decodes TTS, including streams with unknown length.
-
-        MPD reports ``duration=0`` for some playable HTTP streams while their
-        ``elapsed`` counter advances normally. Rejecting those after two seconds
-        used to interrupt a title mid-sentence by immediately starting the episode.
-        A genuinely empty/unplayable clip never makes playback progress.
-        """
-        status, song = self._read()
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            if status['mpd_error'] or (song.get('file') and song['file'] != url):
-                break
-            if status['state'] == 'play':
-                if status['duration'] > 0:
-                    return status, song
-                if status['elapsed'] >= .5:
-                    log.info('TTS läuft in MPD mit unbekannter Audiodauer (elapsed=%.1f s)', status['elapsed'])
-                    return status, song
-            # A brief decoder startup can transiently report play/0/0 even for
-            # an empty file. Do not accept it without evidence of progress.
-            time.sleep(.1)
-            status, song = self._read()
-        if status['mpd_error']:
-            raise PlayerError('MPD-TTS-Decoderfehler: ' + status['mpd_error'])
-        if song.get('file') and song['file'] != url:
-            raise PlayerError('MPD hat während der TTS-Prüfung die Audioquelle gewechselt')
-        if status['state'] == 'play' and not status['duration']:
-            raise PlayerError('MPD meldet für die TTS-Datei 0 Sekunden Audiodauer und keinen Wiedergabefortschritt')
-        raise PlayerError('MPD konnte die TTS-Datei nicht abspielen')
+        return self.speech.wait_for_audio(url)
 
     def episode(self, episode_id):
-        row = self.db.one("SELECT e.*,COALESCE(f.display_title,f.title) AS podcast,f.favorite,f.cover AS feed_cover,f.kind AS feed_kind FROM episodes e JOIN feeds f ON f.id=e.feed_id WHERE e.id=?", (episode_id,))
-        if not row:
-            raise PlayerError("Episode nicht gefunden", code='not_found', status_code=404)
-        return row
+        return episode(self.db, episode_id)
 
     def queue(self):
-        return self.db.rows("SELECT e.*,COALESCE(f.display_title,f.title) AS podcast,f.cover AS feed_cover,q.rank,q.error AS queue_error FROM queue q JOIN episodes e ON e.id=q.episode_id JOIN feeds f ON f.id=e.feed_id ORDER BY q.rank,e.id")
+        return self.queue_store.items()
 
     def persist(self):
-        self.db.put("playback", self.saved)
+        self.runtime.persist()
 
     def remaining(self):
-        if self.saved["deadline"] is not None:
-            return max(0, self.saved["deadline"] - self.clock())
-        return self.saved["remaining"]
+        return self.sleep_timer.remaining()
 
     def _timer_suspended(self):
-        intro = self.saved.get('intro')
-        return bool(intro and (intro.get('kind') in ('mode', 'custom') or intro.get('restart_timer') or intro.get('freeze_timer')))
+        return self.sleep_timer.suspended()
 
     def state(self):
         with self.lock:
@@ -243,8 +143,7 @@ class Player:
                               "suspended": self._timer_suspended()}}
 
     def _queue_changed(self):
-        self.revision += 1
-        self.db.put("queue_revision", self.revision)
+        self.queue_store.changed()
         self.undo = None
 
     def enqueue(self, episode_id):
@@ -252,21 +151,15 @@ class Player:
             ep = self.episode(episode_id)
             if ep['source_type'] == 'web' and self.media and self.media.downloads:
                 self.media.downloads.start_download(ep)
-            if self.db.one("SELECT 1 FROM queue WHERE episode_id=?", (episode_id,)):
+            if self.queue_store.contains(episode_id):
                 return False
-            self.db.execute("INSERT INTO queue(episode_id,rank) VALUES(?,(SELECT COALESCE(MAX(rank),0)+1 FROM queue))", (episode_id,))
+            self.queue_store.append(episode_id)
             self._queue_changed()
             return True
 
     def reorder(self, ids, revision):
         with self.lock:
-            if revision != self.revision:
-                raise PlayerError("Warteschlange wurde inzwischen geändert. Bitte erneut versuchen.")
-            existing = [e["id"] for e in self.queue()]
-            if len(ids) != len(set(ids)) or set(ids) != set(existing):
-                raise PlayerError("Ungültige Warteschlangenreihenfolge")
-            with self.db.connect() as db:
-                db.executemany("UPDATE queue SET rank=? WHERE episode_id=?", enumerate(ids))
+            self.queue_store.reorder(ids, revision)
             self._queue_changed()
 
     def remove(self, episode_id=None):
@@ -274,10 +167,7 @@ class Player:
             if self.saved.get('waiting_download', {}).get('episode_id') == episode_id or episode_id is None:
                 self.saved.pop('waiting_download', None)
                 self.persist()
-            if episode_id is None:
-                self.db.execute("DELETE FROM queue")
-            else:
-                self.db.execute("DELETE FROM queue WHERE episode_id=?", (episode_id,))
+            self.queue_store.remove(episode_id)
             self._queue_changed()
 
     def retry(self, episode_id):
@@ -285,28 +175,20 @@ class Player:
             ep = self.episode(episode_id)
             if ep['source_type'] == 'web' and self.media and self.media.downloads:
                 self.media.downloads.start_download(ep)
-            self.db.execute("UPDATE queue SET error='' WHERE episode_id=?", (episode_id,))
+            self.queue_store.error(episode_id, "")
             self._queue_changed()
 
     def sleep_defaults(self):
         return self.db.get('sleep_defaults', {'minutes': 15, 'when_queue_empty': 'random_unheard'})
 
-    def _begin_run(self, *, preserve_timer=False):
-        self.saved['run_active'] = True
-        self.saved.pop('preset_pending', None)
+    def _begin_run(self):
+        self.sleep_timer.begin()
 
     def _restart_sleep_timer(self):
-        """A manual start/resume restarts the selected period, including timer-off."""
-        self.saved.update(remaining=self.saved['timer_seconds'], deadline=None)
-        intro = self.saved.get('intro')
-        if intro:
-            target = intro['resume']['playback'].get('intro') if intro.get('kind') in ('mode', 'custom') else intro
-            if target:
-                target['restart_timer'] = True
+        self.sleep_timer.restart()
 
     def _freeze(self):
-        self.saved["remaining"] = self.remaining()
-        self.saved["deadline"] = None
+        self.sleep_timer.freeze()
 
     def _checkpoint(self, *, estimate=False):
         if self.saved.get("intro"):
@@ -383,7 +265,7 @@ class Player:
                     self.persist()
                 elif status["state"] == "play" and self.saved["deadline"] is None:
                     resumed = self.previous_state in ('pause', 'stop')
-                    self._begin_run(preserve_timer=resumed)
+                    self._begin_run()
                     if resumed:
                         self._restart_sleep_timer()
                     if self.saved["timer_seconds"] > 0:
@@ -399,8 +281,8 @@ class Player:
                     self._advance(natural=True)
                 elif status["mpd_error"] and self.previous_state == "play" and not expired:
                     ep = self.saved["episode_id"]
-                    if ep and not self.db.one("SELECT 1 FROM queue WHERE episode_id=?", (ep,)):
-                        self.db.execute("INSERT INTO queue VALUES(?, -1, ?)", (ep, status["mpd_error"]))
+                    if ep and not self.queue_store.contains(ep):
+                        self.queue_store.failed_front(ep, status["mpd_error"])
                         self._queue_changed()
                     self.error = "MPD konnte die aktuelle Episode nicht abspielen."
                     self._advance(natural=True)
@@ -443,7 +325,7 @@ class Player:
             self.start_episode(id_, from_start=waiting.get('from_start', False), restart_timer=False)
         elif not task or task['state'] in ('failed', 'error', 'cancelled', 'deleted', 'missing'):
             self.saved.pop('waiting_download', None)
-            self.db.execute("UPDATE queue SET error='Download fehlgeschlagen oder abgebrochen' WHERE episode_id=?", (id_,))
+            self.queue_store.error(id_, "Download fehlgeschlagen oder abgebrochen")
             self._queue_changed()
             self._advance(natural=True)
         self.persist()
@@ -551,7 +433,7 @@ class Player:
                     raise MPDUnavailable("MPD ist nicht erreichbar. Warteschlange bleibt unverändert.") from connection_error
                 raise PlayerError("Episode konnte nicht gestartet werden") from exc
             self.saved.pop("intro", None)
-            self._begin_run(preserve_timer=restart_timer)
+            self._begin_run()
             if restart_timer:
                 self._restart_sleep_timer()
             if self.saved["deadline"] is None and self.saved["timer_seconds"]:
@@ -559,8 +441,8 @@ class Player:
             self.saved.update(episode_id=episode_id, song_id=song_id, source_url=source_url, source_kind=source_kind)
             self.saved['activity_run'] = uuid.uuid4().hex
             self.db.execute("UPDATE episodes SET last_started=?,completed=0,position=? WHERE id=?", (self.clock(), position, episode_id))
-            if self.db.one("SELECT 1 FROM queue WHERE episode_id=?", (episode_id,)):
-                self.db.execute("DELETE FROM queue WHERE episode_id=?", (episode_id,))
+            if self.queue_store.contains(episode_id):
+                self.queue_store.remove(episode_id)
                 self._queue_changed()
             self.undo = None
             self.status, self.last_song, self.error = status, song, ""
@@ -591,7 +473,7 @@ class Player:
             return False
         if intro.get('kind') == 'custom' and intro.get('waiting_next'):
             self.status, self.last_song, self.error = status, song, ''
-            self.announcement_wake.set()
+            self.announcement_queue.wake.set()
             return True
         self.status, self.last_song, self.error = status, song, ''
         if status['state'] == 'play' and self.previous_state == 'pause' and intro.get('kind') != 'custom':
@@ -654,21 +536,15 @@ class Player:
             raise
         except PlayerError:
             if self.db.one('SELECT 1 FROM episodes WHERE id=?', (intro['episode_id'],)):
-                self.db.execute("INSERT INTO queue(episode_id,rank,error) VALUES(?,-1,'Episode konnte nicht gestartet werden') ON CONFLICT(episode_id) DO UPDATE SET error=excluded.error", (intro['episode_id'],))
+                self.queue_store.failed_front(intro["episode_id"], "Episode konnte nicht gestartet werden")
                 self._queue_changed()
             self._advance(natural=True, restart_timer=intro.get('restart_timer', False))
 
     def random_episode(self, exclude=()):
-        scope = " AND f.favorite=1" if self.mode else ""
-        if self.saved['when_queue_empty'] == 'random_unheard':
-            scope += ' AND e.completed=0'
-        args = (json.dumps(list(exclude)), self.saved["episode_id"])
-        # Avoid the current episode if there are alternatives; a single-episode library can repeat.
-        base = """SELECT e.* FROM episodes e JOIN feeds f ON f.id=e.feed_id
-                  LEFT JOIN media_roots r ON r.id=e.media_root_id
-                  WHERE e.hidden=0 AND e.random_excluded=0 AND (e.source_type<>'web' OR EXISTS(SELECT 1 FROM downloads d WHERE d.episode_id=e.id AND d.state='ready'))
-                  AND (e.url<>'' OR (e.local_source IS NOT NULL AND e.source_present=1 AND r.enabled=1))""" + scope
-        return self.db.one(base + " AND e.id NOT IN (SELECT value FROM json_each(?)) ORDER BY (e.id IS ?) ASC, RANDOM() LIMIT 1", args)
+        candidates = random_candidates(self.db, favorites_only=self.mode,
+            selection=self.saved['when_queue_empty'], exclude=exclude,
+            current=self.saved["episode_id"], limit=1, full=True)
+        return candidates[0] if candidates else None
 
     def _advance(self, natural=False, *, restart_timer=False, freeze_timer=False):
         failures = []
@@ -696,7 +572,7 @@ class Player:
             except MPDUnavailable:
                 raise
             except PlayerError:
-                self.db.execute("UPDATE queue SET error='Episode konnte nicht gestartet werden' WHERE episode_id=?", (ep["id"],))
+                self.queue_store.error(ep["id"], "Episode konnte nicht gestartet werden")
                 self._queue_changed()
                 failures.append(ep["id"])
         # Natural EOF and explicit Next share the same queue-then-random policy.
@@ -762,9 +638,7 @@ class Player:
             wanted = [r for r in old["queue"] if r["id"] != old["episode_id"]]
             if displaced and displaced != old["episode_id"] and displaced not in [r["id"] for r in wanted]:
                 wanted.insert(0, {"id": displaced, "queue_error": ""})
-            with self.db.connect() as db:
-                db.execute("DELETE FROM queue")
-                db.executemany("INSERT INTO queue VALUES(?,?,?)", [(e["id"], i, e["queue_error"]) for i, e in enumerate(wanted)])
+            self.queue_store.replace(wanted)
             self._queue_changed()
             if not old["playing"]:
                 self.pause()
@@ -780,7 +654,7 @@ class Player:
             if waiting and action in ('pause', 'toggle', 'normal', 'next', 'episode'):
                 self.saved.pop('waiting_download', None)
                 if action == 'next':
-                    self.db.execute("UPDATE queue SET error='Manuell übersprungen' WHERE episode_id=?", (waiting['episode_id'],))
+                    self.queue_store.error(waiting["episode_id"], "Manuell übersprungen")
                 self.persist()
                 if action in ('pause', 'toggle'):
                     return
@@ -865,7 +739,7 @@ class Player:
                 return
             if self.status["state"] == "pause" and self.last_song:
                 self.mpd.call("pause", 0)
-                self._begin_run(preserve_timer=True)
+                self._begin_run()
                 if restart_timer:
                     self._restart_sleep_timer()
                 if self.saved["timer_seconds"]:
@@ -952,51 +826,22 @@ class Player:
         self.previous_state = self.status['state']
         self.persist()
 
-    def _save_announcements(self):
-        terminal = [job for job in self.announcements if job['state'] in ('done', 'failed', 'cancelled')]
-        keep = {job['id'] for job in terminal[-100:]}
-        self.announcements = [job for job in self.announcements
-                              if job['state'] not in ('done', 'failed', 'cancelled') or job['id'] in keep]
-        self.db.put('announcement_jobs', self.announcements)
-
-    def _announcement_result(self, job):
-        pending = [item['id'] for item in self.announcements if item['state'] in ('queued', 'generating')]
-        return {**job, 'queue_position': pending.index(job['id']) + 1 if job['id'] in pending else 0}
-
     def announcement_status(self, id_=None):
         with self.lock:
-            if id_ is None:
-                return [self._announcement_result(job) for job in self.announcements]
-            job = next((item for item in self.announcements if item['id'] == id_), None)
-            if job is None:
-                raise PlayerError('Ansage nicht gefunden', code='not_found', status_code=404)
-            return self._announcement_result(job)
+            return self.announcement_queue.status(id_)
 
     def announce(self, text):
         with self.lock:
             settings = getattr(self.notifications, 'settings', None)
             if settings is not None and hasattr(settings, 'tts_audio_url') and not settings.tts_audio_url:
                 raise PlayerError('TTS_AUDIO_URL ist nicht konfiguriert', code='tts_not_configured', status_code=503)
-            if sum(job['state'] in ('queued', 'generating', 'playing') for job in self.announcements) >= 50:
-                raise PlayerError('Die Ansagewarteschlange ist voll', code='announcement_queue_full', status_code=429)
-            job = {'id': uuid.uuid4().hex, 'text': text, 'state': 'queued', 'error': '',
-                   'created': time.time(), 'finished': None}
-            self.announcements.append(job)
-            self._save_announcements()
-            self.announcement_wake.set()
-            return self._announcement_result(job)
+            return self.announcement_queue.enqueue(text)
 
     def _end_announcement_job(self, id_, state='done', error=''):
-        job = next((item for item in self.announcements if item['id'] == id_), None)
-        if job and job['state'] not in ('done', 'failed', 'cancelled'):
-            job.update(state=state, error=error, finished=time.time())
-            self._save_announcements()
+        self.announcement_queue.finish(id_, state, error)
 
     def _cancel_announcements(self):
-        for job in self.announcements:
-            if job['state'] in ('queued', 'generating', 'playing'):
-                job.update(state='cancelled', finished=time.time())
-        self._save_announcements()
+        self.announcement_queue.cancel()
 
     def process_announcements(self):
         # One worker generates speech; the MPD monitor and API controls keep running.
@@ -1008,11 +853,11 @@ class Player:
                 intro = self.saved.get('intro')
                 if intro and not (intro.get('kind') == 'custom' and intro.get('waiting_next')):
                     return False
-                job = next((item for item in self.announcements if item['state'] == 'queued'), None)
+                job = self.announcement_queue.next_queued()
                 if job is None:
                     return False
                 job['state'] = 'generating'
-                self._save_announcements()
+                self.announcement_queue.save()
             try:
                 audio = self.notifications.title_audio(job['text'])
                 if not audio:
@@ -1021,7 +866,7 @@ class Player:
                     if self.stop_event.is_set():
                         if job['state'] == 'generating':
                             job['state'] = 'queued'
-                            self._save_announcements()
+                            self.announcement_queue.save()
                         return False
                     if job['state'] == 'cancelled':
                         return True
@@ -1030,19 +875,19 @@ class Player:
                     intro = self.saved.get('intro')
                     if intro and not (intro.get('kind') == 'custom' and intro.get('waiting_next')):
                         job['state'] = 'queued'
-                        self._save_announcements()
+                        self.announcement_queue.save()
                         return False
                     job['state'] = 'playing'
-                    self._save_announcements()
+                    self.announcement_queue.save()
                     self._start_announcement(job['text'], audio, kind='custom', strict=True, job_id=job['id'])
             except Exception as exc:
                 with self.lock:
                     # A concurrent manual source change wins over generated audio.
                     if job['state'] != 'cancelled':
                         job.update(state='failed', error=str(exc) if isinstance(exc, PlayerError) else 'Ansage konnte nicht erzeugt oder abgespielt werden', finished=time.time())
-                        self._save_announcements()
+                        self.announcement_queue.save()
                     intro = self.saved.get('intro', {})
-                    if intro.get('waiting_next') and not any(item['state'] in ('queued', 'generating') for item in self.announcements):
+                    if intro.get('waiting_next') and not self.announcement_queue.has_pending():
                         self._finish_announcement()
                 log.warning('Ansage fehlgeschlagen', exc_info=True)
             return True
@@ -1050,22 +895,11 @@ class Player:
             self.announcement_lock.release()
 
     def start_announcement_worker(self):
-        def loop():
-            while not self.stop_event.is_set():
-                try:
-                    worked = self.process_announcements()
-                except Exception:
-                    log.warning('Ansagewarteschlange konnte nicht verarbeitet werden', exc_info=True)
-                    worked = False
-                if not worked:
-                    self.announcement_wake.wait(.5)
-                    self.announcement_wake.clear()
-        self.announcement_thread = threading.Thread(target=loop, name='announcements', daemon=True)
-        self.announcement_thread.start()
+        self.announcement_queue.start(self.process_announcements, self.stop_event)
 
     def _announce_mode(self, text):
         if (self.announcement_lock.locked() or self.saved.get('intro', {}).get('kind') == 'custom'
-                or any(job['state'] in ('queued', 'generating') for job in self.announcements)):
+                or self.announcement_queue.has_pending()):
             # Mode changes still speak, but join an existing announcement batch.
             self.announce(text)
             return
@@ -1141,14 +975,14 @@ class Player:
         intro = self.saved['intro']
         if intro.get('kind') == 'custom' and not intro.get('restoring'):
             self._end_announcement_job(intro.get('announcement_id'))
-            if any(job['state'] in ('queued', 'generating') for job in self.announcements):
+            if self.announcement_queue.has_pending():
                 if self.status['state'] in ('play', 'pause'):
                     self.mpd.call('stop')
                 intro.update(waiting_next=True, timeout_at=None)
                 self.status, self.last_song = self._read()
                 self.previous_state = self.status['state']
                 self.persist()
-                self.announcement_wake.set()
+                self.announcement_queue.wake.set()
                 return
         resume = intro['resume']
         wanted = resume['status']['state']
@@ -1198,17 +1032,7 @@ class Player:
 
     def timer(self, seconds=None, extend=0):
         with self.lock:
-            if extend:
-                if not self.saved["timer_seconds"]:
-                    raise PlayerError("Sleep-Timer ist ausgeschaltet")
-                remaining = self.remaining() + extend
-            else:
-                self.saved["timer_seconds"] = seconds
-                remaining = seconds
-            self.saved["remaining"] = remaining
-            if not self.saved["run_active"]:
-                self.saved["preset_pending"] = True
-            self.saved["deadline"] = self.clock() + remaining if self.status["state"] == "play" and self.saved["timer_seconds"] and not self._timer_suspended() and (not self.saved.get("intro") or self.saved["run_active"]) else None
+            self.sleep_timer.configure(self.status["state"], seconds, extend)
             self.persist()
 
     def delete_episodes(self, ids):
@@ -1262,9 +1086,7 @@ class Player:
     def close(self):
         self.stop_event.set()
         self.monitor_wake.set()
-        self.announcement_wake.set()
-        if self.announcement_thread:
-            self.announcement_thread.join(timeout=7)
+        self.announcement_queue.close()
         if self.thread:
             self.thread.join(timeout=7)
         close = getattr(self.mpd, 'close', None)

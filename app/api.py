@@ -26,7 +26,8 @@ from .config import Settings
 from .db import Database
 from .feeds import FeedJobs, web_url
 from .integrations import MPD, DisabledMPD, Notifications
-from .player import Player, PlayerError, MPDUnavailable
+from .player import Player
+from .playback_state import PlayerError, MPDUnavailable
 from .media import MediaLibrary, MediaError
 from .downloads import Downloads
 from .youtube import YouTubeCatalog, KINDS as YOUTUBE_KINDS

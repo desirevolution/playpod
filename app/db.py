@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 import json
 import re
 import time
@@ -45,6 +45,15 @@ MIGRATION_2 = [
 ]
 
 
+def _backup_before(db, path, version):
+    backup = Path(f"{path}.before-v{version}.sqlite3")
+    if backup.exists():
+        return
+    db.commit()
+    with closing(sqlite3.connect(backup)) as dest:
+        db.backup(dest)
+
+
 class Database:
     def __init__(self, path):
         path = str(path)
@@ -64,13 +73,7 @@ class Database:
             if version < 2:
                 # Upgrade existing legacy databases in place, with a consistent backup first.
                 if version == 1:
-                    backup = Path(path + ".before-v2.sqlite3")
-                    if not backup.exists():
-                        dest = sqlite3.connect(backup)
-                        try:
-                            db.backup(dest)
-                        finally:
-                            dest.close()
+                    _backup_before(db, path, 2)
                 db.execute("BEGIN IMMEDIATE")
                 for statement in MIGRATION_2:
                     db.execute(statement)
@@ -79,13 +82,7 @@ class Database:
                 db.commit()
             if version < 3:
                 if version in (1, 2):
-                    backup = Path(path + ".before-v3.sqlite3")
-                    if not backup.exists():
-                        dest = sqlite3.connect(backup)
-                        try:
-                            db.backup(dest)
-                        finally:
-                            dest.close()
+                    _backup_before(db, path, 3)
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("""CREATE TABLE downloads(
                     episode_id INTEGER PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,
@@ -96,13 +93,7 @@ class Database:
                 db.commit()
             if version < 4:
                 if version > 0:
-                    backup = Path(path + ".before-v4.sqlite3")
-                    if not backup.exists():
-                        dest = sqlite3.connect(backup)
-                        try:
-                            db.backup(dest)
-                        finally:
-                            dest.close()
+                    _backup_before(db, path, 4)
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("ALTER TABLE episodes ADD COLUMN source_type TEXT NOT NULL DEFAULT 'audio'")
                 db.execute("ALTER TABLE downloads ADD COLUMN phase TEXT NOT NULL DEFAULT 'download'")
@@ -111,15 +102,7 @@ class Database:
                 db.commit()
             if version < 5:
                 if version > 0:
-                    backup = Path(path + '.before-v5.sqlite3')
-                    if not backup.exists():
-                        # Previous schema steps have committed before backing up.
-                        db.commit()
-                        dest = sqlite3.connect(backup)
-                        try:
-                            db.backup(dest)
-                        finally:
-                            dest.close()
+                    _backup_before(db, path, 5)
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('''CREATE TABLE activity(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, created REAL NOT NULL,
@@ -132,14 +115,8 @@ class Database:
                 db.execute('PRAGMA user_version=5')
             if version < 6:
                 db.commit()
-                backup = Path(path + ".before-v6.sqlite3")
-                if version > 0 and not backup.exists():
-                    db.commit()
-                    dest = sqlite3.connect(backup)
-                    try:
-                        db.backup(dest)
-                    finally:
-                        dest.close()
+                if version > 0:
+                    _backup_before(db, path, 6)
                 db.execute('BEGIN IMMEDIATE')
                 columns = {row[1] for row in db.execute('PRAGMA table_info(feeds)')}
                 if 'import_limit' not in columns:
@@ -151,13 +128,8 @@ class Database:
                 db.execute('PRAGMA user_version=6')
             if version < 7:
                 db.commit()
-                backup = Path(path + ".before-v7.sqlite3")
-                if version > 0 and not backup.exists():
-                    dest = sqlite3.connect(backup)
-                    try:
-                        db.backup(dest)
-                    finally:
-                        dest.close()
+                if version > 0:
+                    _backup_before(db, path, 7)
                 db.execute('BEGIN IMMEDIATE')
                 columns = {row[1] for row in db.execute('PRAGMA table_info(feeds)')}
                 if 'display_title' not in columns:
@@ -169,13 +141,8 @@ class Database:
                 db.execute('PRAGMA user_version=7')
             if version < 8:
                 db.commit()
-                backup = Path(path + ".before-v8.sqlite3")
-                if version > 0 and not backup.exists():
-                    dest = sqlite3.connect(backup)
-                    try:
-                        db.backup(dest)
-                    finally:
-                        dest.close()
+                if version > 0:
+                    _backup_before(db, path, 8)
                 db.execute('BEGIN IMMEDIATE')
                 columns = {row[1] for row in db.execute('PRAGMA table_info(episodes)')}
                 if 'random_excluded' not in columns:
@@ -185,13 +152,8 @@ class Database:
                 db.execute('PRAGMA user_version=8')
             if version < 9:
                 db.commit()
-                backup = Path(path + ".before-v9.sqlite3")
-                if version > 0 and not backup.exists():
-                    dest = sqlite3.connect(backup)
-                    try:
-                        db.backup(dest)
-                    finally:
-                        dest.close()
+                if version > 0:
+                    _backup_before(db, path, 9)
                 # Rebuild with foreign keys disabled outside the transaction;
                 # preserve all columns, IDs, indexes and incoming references.
                 db.execute("PRAGMA foreign_keys=OFF")

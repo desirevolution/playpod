@@ -67,9 +67,10 @@ export function renderDialog(this: PlayPodApp) {
                   ?disabled=${this.busy}
                   @click=${() =>
                     void this.perform(async () => {
-                      this.state = await this.api("episodes/play", "POST", {
-                        episode_id: e.id,
-                        from_start: true,
+                      this.state = await this.executePlayback({
+                        kind: "playEpisode",
+                        episodeId: e.id,
+                        fromStart: true,
                       });
                       this.close();
                     })}

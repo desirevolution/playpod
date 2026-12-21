@@ -19,6 +19,13 @@ import type {
   ActivityPage,
 } from "./types";
 import { icon } from "./ui";
+import { requestApi } from "./api";
+import {
+  MpdController,
+  type PlaybackController,
+  type PlaybackCommand,
+} from "./playback";
+import { loadLibrary } from "./library";
 import { BrowserPlayer } from "./browser-player";
 import { DisplayClock } from "./display-clock";
 import { Polling } from "./polling";
@@ -75,6 +82,9 @@ export class PlayPodApp extends LitElement {
   state: PlayerState | null = null;
   target: "mpd" | "browser" | null = null;
   browser: BrowserPlayer | null = null;
+  private mpdController = new MpdController((path, method, body) =>
+    this.api(path, method, body),
+  );
   browserReady: Promise<void> | null = null;
   downloads: DownloadStatus = {
     enabled: false,
@@ -308,7 +318,7 @@ export class PlayPodApp extends LitElement {
   async ensureBrowser() {
     if (!this.browser) {
       this.browser = new BrowserPlayer(
-        (path, method, body) => this.rawApi(path, method, body),
+        (path, method, body) => this.api(path, method, body),
         () => {
           if (this.target === "browser" && this.browser)
             this.state = this.browser.snapshot();
@@ -333,46 +343,31 @@ export class PlayPodApp extends LitElement {
     this.state =
       target === "browser"
         ? this.browser!.snapshot()
-        : await this.rawApi<PlayerState>("state");
+        : await this.mpdController.getState();
     this.seekDraft = this.volumeDraft = null;
   }
   async api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
-    if (this.target === "browser" && this.browser?.handles(path)) {
-      const result = await this.browser.command(path, method, body);
-      if (method !== "GET" && result && typeof result === "object")
-        this.commandStates.add(result);
-      return result as T;
-    }
-    return this.rawApi(path, method, body);
+    const result = await requestApi<T>(path, method, body);
+    if (method !== "GET" && result && typeof result === "object")
+      this.commandStates.add(result);
+    return result;
   }
-  async rawApi<T>(path: string, method = "GET", body?: unknown): Promise<T> {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 30000);
-    try {
-      const r = await fetch("/api/v1/" + path, {
-        method,
-        keepalive: path === "browser/progress",
-        headers: { "Content-Type": "application/json" },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: controller.signal,
-      });
-      if (!r.ok) {
-        let detail = t("Anfrage fehlgeschlagen");
-        let code = "";
-        try {
-          const d = await r.json();
-          if (typeof d.error?.message === "string") detail = d.error.message;
-          code = d.error?.code || "";
-        } catch {}
-        throw Object.assign(new Error(detail), { status: r.status, code });
-      }
-      const result = await r.json();
-      if (method !== "GET" && result && typeof result === "object")
-        this.commandStates.add(result);
-      return result as T;
-    } finally {
-      clearTimeout(timeout);
+  private async playbackController(): Promise<PlaybackController> {
+    if (this.target === "browser") {
+      await this.ensureBrowser();
+      return this.browser!;
     }
+    return this.mpdController;
+  }
+  async executePlayback(command: PlaybackCommand) {
+    const result = await (await this.playbackController()).execute(command);
+    this.commandStates.add(result);
+    return result;
+  }
+  async enqueuePlayback(id: number) {
+    const result = await (await this.playbackController()).enqueue(id);
+    this.commandStates.add(result.state);
+    return result;
   }
   notify(text: string) {
     this.message = localizeMessage(text);
@@ -398,7 +393,7 @@ export class PlayPodApp extends LitElement {
             await this.browser!.refreshCurrent(metadataDue);
             if (current()) this.state = this.browser!.snapshot();
           } else {
-            const state = await this.rawApi<PlayerState>("state");
+            const state = await this.mpdController.getState();
             if (current() && this.target === target) this.state = state;
           }
           if (current()) this.connectionError = "";
@@ -418,7 +413,7 @@ export class PlayPodApp extends LitElement {
       playerStatus(),
       run("config", this.config ? 60000 : 2000, async () => {
         try {
-          const config = await this.rawApi<Config>("config");
+          const config = await this.api<Config>("config");
           if (!current()) return;
           this.config = config;
           this.configError = "";
@@ -450,7 +445,7 @@ export class PlayPodApp extends LitElement {
           : 30000,
         async () => {
           try {
-            const status = await this.rawApi<DownloadStatus>("downloads");
+            const status = await this.api<DownloadStatus>("downloads");
             if (current()) this.downloads = status;
           } catch {
             if (current())
@@ -464,7 +459,7 @@ export class PlayPodApp extends LitElement {
       ),
       run("jobs", activeJobs ? 2000 : 20000, async () => {
         try {
-          const jobs = await this.rawApi<Job[]>("jobs");
+          const jobs = await this.api<Job[]>("jobs");
           if (current()) {
             this.jobs = jobs;
             this.jobsError = "";
@@ -486,7 +481,7 @@ export class PlayPodApp extends LitElement {
       ...(this.dialog?.kind === "cleanup" && this.job
         ? [
             run("cleanup", 2000, async () => {
-              const job = await this.rawApi<Job>("jobs/" + this.job!.id);
+              const job = await this.api<Job>("jobs/" + this.job!.id);
               if (
                 current() &&
                 this.dialog?.kind === "cleanup" &&
@@ -502,24 +497,19 @@ export class PlayPodApp extends LitElement {
     if (this.view !== "management") return;
     const seq = ++this.sequence;
     const epoch = this.commandEpoch;
-    const args = new URLSearchParams({
-      q: this.query,
-      filter: this.filter,
-      offset: String(this.offset),
-      limit: "50",
-      language: getLocale(),
-    });
-    if (this.feedFilter) args.set("feed_id", String(this.feedFilter));
     try {
-      const [feeds, result] = await Promise.all([
-        this.api<Feed[]>(
-          "feeds?" +
-            new URLSearchParams({ q: this.query, language: getLocale() }),
-        ),
-        this.api<{ items: Episode[]; total: number }>("episodes?" + args),
-      ]);
+      const result = await loadLibrary(
+        (path, method, body) => this.api(path, method, body),
+        {
+          query: this.query,
+          filter: this.filter,
+          offset: this.offset,
+          feedId: this.feedFilter,
+          language: getLocale(),
+        },
+      );
       if (seq === this.sequence && epoch === this.commandEpoch) {
-        this.feeds = feeds;
+        this.feeds = result.feeds;
         this.episodes = result.items;
         this.total = result.total;
         this.managementLoaded = true;
@@ -547,7 +537,7 @@ export class PlayPodApp extends LitElement {
     const epoch = this.commandEpoch;
     try {
       this.readActivitySeen();
-      const status = await this.rawApi<{ latest: number; unseen: number }>(
+      const status = await this.api<{ latest: number; unseen: number }>(
         `activity/status?after=${this.activitySeen}`,
       );
       if (epoch !== this.commandEpoch || !this.isConnected) return;
@@ -579,7 +569,7 @@ export class PlayPodApp extends LitElement {
     if (more && this.activityCursor)
       args.set("before", String(this.activityCursor));
     try {
-      const page = await this.rawApi<ActivityPage>("activity?" + args);
+      const page = await this.api<ActivityPage>("activity?" + args);
       if (seq !== this.activitySequence || epoch !== this.commandEpoch) return;
       const overlaps = page.items.some((event) =>
         this.activityItems.some((old) => old.id === event.id),
@@ -616,7 +606,7 @@ export class PlayPodApp extends LitElement {
     try {
       const locationInfo =
         target.kind === "episodes"
-          ? await this.rawApi<{
+          ? await this.api<{
               feed_id: number;
               offset: number;
               hidden?: boolean;
@@ -747,45 +737,49 @@ export class PlayPodApp extends LitElement {
     switch (action) {
       case "volume-up":
       case "volume-down": {
-        this.state = await this.api("volume/adjust", "POST", {
+        this.state = await this.executePlayback({
+          kind: "volumeBy",
           delta: action === "volume-up" ? 5 : -5,
         });
         break;
       }
       case "sleep":
-        this.state = await this.api(
-          this.state?.sleep_mode ? "playback/toggle" : "playback/sleep",
-          "POST",
-          this.state?.sleep_mode ? { timer: "preserve" } : {},
+        this.state = await this.executePlayback(
+          this.state?.sleep_mode
+            ? { kind: "toggle", timer: "preserve" }
+            : { kind: "sleep" },
         );
         break;
       case "normal":
-        this.state = await this.api("playback/normal", "POST");
+        this.state = await this.executePlayback({ kind: "normal" });
         break;
       case "toggle":
-        this.state = await this.api("playback/toggle", "POST", {
+        this.state = await this.executePlayback({
+          kind: "toggle",
           timer: "preserve",
         });
         break;
       case "next":
       case "undo":
-        this.state = await this.api("playback/" + action, "POST");
+        this.state = await this.executePlayback({ kind: action });
         break;
       case "rewind":
       case "forward":
-        this.state = await this.api("seek", "POST", {
-          offset_seconds: action === "forward" ? 30 : -30,
+        this.state = await this.executePlayback({
+          kind: "seekBy",
+          offset: action === "forward" ? 30 : -30,
         });
         break;
       case "mode":
-        this.state = await this.api("mode/toggle", "POST");
+        this.state = await this.executePlayback({ kind: "toggleFavorites" });
         break;
       case "extend":
-        this.state = await this.api("timer/extend", "POST", { minutes: 5 });
+        this.state = await this.executePlayback({ kind: "extend", minutes: 5 });
         break;
       case "play":
-        this.state = await this.api("episodes/play", "POST", {
-          episode_id: id,
+        this.state = await this.executePlayback({
+          kind: "playEpisode",
+          episodeId: id!,
         });
         this.notify(
           this.state?.phase === "announcement"
@@ -794,11 +788,7 @@ export class PlayPodApp extends LitElement {
         );
         break;
       case "enqueue": {
-        const r = await this.api<{ added: boolean; state: PlayerState }>(
-          "queue",
-          "POST",
-          { episode_id: id },
-        );
+        const r = await this.enqueuePlayback(id!);
         this.state = r.state;
         this.notify(
           r.added
@@ -831,10 +821,16 @@ export class PlayPodApp extends LitElement {
         break;
       }
       case "queue-remove":
-        this.state = await this.api("queue/" + id, "DELETE");
+        this.state = await this.executePlayback({
+          kind: "remove",
+          episodeId: id!,
+        });
         break;
       case "retry":
-        this.state = await this.api("queue/" + id + "/retry", "POST");
+        this.state = await this.executePlayback({
+          kind: "retry",
+          episodeId: id!,
+        });
         break;
       case "up":
       case "down":
@@ -886,7 +882,8 @@ export class PlayPodApp extends LitElement {
   }
   async order(ids: number[]) {
     if (this.state)
-      this.state = await this.api("queue/order", "PUT", {
+      this.state = await this.executePlayback({
+        kind: "reorder",
         ids,
         revision: this.state.revision,
       });
@@ -1059,7 +1056,7 @@ export class PlayPodApp extends LitElement {
           "Die wartenden Einträge werden entfernt. Die aktuelle Wiedergabe läuft weiter.",
         ),
         async () => {
-          this.state = await this.api("queue", "DELETE");
+          this.state = await this.executePlayback({ kind: "clearQueue" });
           this.close();
         },
       );

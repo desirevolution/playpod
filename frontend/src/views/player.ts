@@ -59,8 +59,9 @@ export function renderPlayer(this: PlayPodApp) {
                   const seconds = Number((ev.target as HTMLInputElement).value);
                   void this.perform(async () => {
                     try {
-                      this.state = await this.api("seek", "POST", {
-                        position_seconds: seconds,
+                      this.state = await this.executePlayback({
+                        kind: "seek",
+                        position: seconds,
                       });
                     } finally {
                       if (this.seekDraft === seconds) this.seekDraft = null;
@@ -135,7 +136,8 @@ export function renderPlayer(this: PlayPodApp) {
                   const value = Number((ev.target as HTMLInputElement).value);
                   void this.perform(async () => {
                     try {
-                      this.state = await this.api("volume", "PUT", {
+                      this.state = await this.executePlayback({
+                        kind: "volume",
                         value,
                       });
                     } finally {
@@ -160,7 +162,8 @@ export function renderPlayer(this: PlayPodApp) {
                       (ev.target as HTMLSelectElement).value,
                     );
                     void this.perform(async () => {
-                      this.state = await this.api("timer", "PUT", {
+                      this.state = await this.executePlayback({
+                        kind: "timer",
                         minutes,
                       });
                     }, true);
@@ -181,8 +184,9 @@ export function renderPlayer(this: PlayPodApp) {
                   ?disabled=${!s || this.busy}
                   @click=${() =>
                     void this.perform(async () => {
-                      this.state = await this.api("playback/random", "PUT", {
-                        value: s?.when_queue_empty === "stop",
+                      this.state = await this.executePlayback({
+                        kind: "random",
+                        enabled: s?.when_queue_empty === "stop",
                       });
                     }, true)}
                 >

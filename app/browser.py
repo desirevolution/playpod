@@ -1,6 +1,5 @@
 """Browser catalog/media helpers; never issue MPD commands or alter its queue/timer."""
 import time
-import json
 from typing import Literal
 import requests
 from fastapi import HTTPException, Request, Query
@@ -8,7 +7,8 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import Field
 from .contracts import Input
-from .player import PlayerError
+from .playback_state import PlayerError
+from .playback_queue import random_candidates
 from .media import MediaError
 from .activity import record
 
@@ -28,13 +28,8 @@ def add_browser_routes(app, db, player, media, downloads):
     def candidates(favorites_only: bool = False, selection: Literal['random','random_unheard'] = 'random',
                    limit: int | None = Query(None, ge=1, le=200),
                    exclude: list[int] = Query(default=[]), current: int | None = None):
-        return db.rows("""SELECT e.id FROM episodes e JOIN feeds f ON f.id=e.feed_id
-            LEFT JOIN media_roots r ON r.id=e.media_root_id
-            WHERE e.hidden=0 AND e.random_excluded=0 AND (?=0 OR f.favorite=1) AND (?='random' OR e.completed=0)
-            AND (e.source_type<>'web' OR EXISTS(SELECT 1 FROM downloads d WHERE d.episode_id=e.id AND d.state='ready'))
-            AND (e.url<>'' OR (e.local_source IS NOT NULL AND e.source_present=1 AND r.enabled=1))
-            AND e.id NOT IN (SELECT value FROM json_each(?))
-            ORDER BY (e.id IS ?) ASC, RANDOM() LIMIT ?""",(favorites_only,selection,json.dumps(exclude),current,limit if limit is not None else -1))
+        return random_candidates(db, favorites_only=favorites_only, selection=selection,
+                                 limit=limit, exclude=exclude, current=current)
 
     @app.get('/api/v1/browser/episodes/{episode_id}/source')
     def source(episode_id: int):

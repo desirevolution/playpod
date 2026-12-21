@@ -1,3 +1,4 @@
+import { PAGE_SIZE } from "../library";
 import { t, localeTag, localizeMessage, countText } from "../i18n";
 import { html, nothing } from "lit";
 import { repeat } from "lit/directives/repeat.js";
@@ -243,19 +244,19 @@ export function renderManagement(this: PlayPodApp) {
             class="ghost"
             ?disabled=${this.offset === 0}
             @click=${() => {
-              this.offset = Math.max(0, this.offset - 50);
+              this.offset = Math.max(0, this.offset - PAGE_SIZE);
               void this.loadManagement();
             }}
           >
             ${t("Zurück")}</button
           ><span class="muted small"
-            >${this.total ? this.offset + 1 : 0}–${Math.min(this.offset + 50, this.total)}
+            >${this.total ? this.offset + 1 : 0}–${Math.min(this.offset + PAGE_SIZE, this.total)}
             ${t("von")} ${this.total}</span
           ><button
             class="ghost"
-            ?disabled=${this.offset + 50 >= this.total}
+            ?disabled=${this.offset + PAGE_SIZE >= this.total}
             @click=${() => {
-              this.offset += 50;
+              this.offset += PAGE_SIZE;
               void this.loadManagement();
             }}
           >

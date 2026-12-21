@@ -62,36 +62,36 @@ test('activity playback identifiers survive pause and reload and change on repla
 
 test('browser controls and queue never use MPD endpoints',async t=>{
   const {p,audio,calls}=rig(t);await p.init();
-  await p.command('queue','POST',{episode_id:2});
-  await p.command('playback/play','POST');
+  await p.enqueue(2);
+  await p.execute({kind:'play'});
   assert.equal(p.current.id,2);assert.equal(p.queue.length,0);assert.equal(audio.paused,false);
-  await p.command('volume/adjust','POST',{delta:5});assert.equal(p.snapshot().volume,60);
-  await p.command('seek','POST',{position_seconds:50});assert.equal(audio.currentTime,50);
+  await p.execute({kind:'volumeBy',delta:5});assert.equal(p.snapshot().volume,60);
+  await p.execute({kind:'seek',position:50});assert.equal(audio.currentTime,50);
   assert.ok(calls.every(c=>c.path.startsWith('browser/')||c.path.startsWith('episodes/')));
 });
 
 test('timer consumes playback only, resume rearms and manual next preserves remaining time',async t=>{
   const {p,audio}=rig(t);await p.start(1);
   audio.advance(30);assert.equal(p.left,870);
-  await p.command('seek','POST',{position_seconds:60});p.tick();assert.equal(p.left,870);
+  await p.execute({kind:'seek',position:60});p.tick();assert.equal(p.left,870);
   p.pause();audio.advance(20);assert.equal(p.left,870);
   await p.play();assert.equal(p.left,900);
-  audio.advance(10);await p.command('queue','POST',{episode_id:2});await p.next();
+  audio.advance(10);await p.enqueue(2);await p.next();
   assert.equal(p.current.id,2);assert.equal(p.left,890);
-  await p.command('timer','PUT',{minutes:30});p.pause();await p.play();assert.equal(p.left,1800);
+  await p.execute({kind:'timer',minutes:30});p.pause();await p.play();assert.equal(p.left,1800);
 });
 
 test('automatic EOF keeps remaining time and uses local queue',async t=>{
-  const {p,audio}=rig(t);await p.start(1);await p.command('queue','POST',{episode_id:2});
+  const {p,audio}=rig(t);await p.start(1);await p.enqueue(2);
   audio.finish();await settled();
   assert.equal(p.current.id,2);assert.equal(p.left,800);assert.equal(p.queue.length,0);
 });
 
 test('expiry pauses without consuming queue; off stays off',async t=>{
-  const {p,audio}=rig(t);await p.start(1);await p.command('queue','POST',{episode_id:2});
+  const {p,audio}=rig(t);await p.start(1);await p.enqueue(2);
   p.seconds=10;p.left=10;audio.advance(11);
   assert.equal(audio.paused,true);assert.equal(p.left,0);assert.equal(p.queue.length,1);
-  await p.command('timer','PUT',{minutes:0});await p.play();audio.advance(80);
+  await p.execute({kind:'timer',minutes:0});await p.play();audio.advance(80);
   assert.equal(audio.paused,false);assert.equal(p.snapshot().timer.enabled,false);
 });
 
@@ -102,7 +102,7 @@ test('reload restores browser queue and position without autoplay',async t=>{
 });
 
 test('autoplay denial keeps queue until an explicit successful play',async t=>{
-  const {p,audio}=rig(t);await p.command('queue','POST',{episode_id:2});audio.blocked=true;
+  const {p,audio}=rig(t);await p.enqueue(2);audio.blocked=true;
   await assert.rejects(p.next(),{name:'NotAllowedError'});
   assert.equal(p.queue.length,1);assert.equal(p.current.id,2);assert.equal(audio.paused,true);
   audio.blocked=false;await p.play();assert.equal(p.queue.length,0);
@@ -116,9 +116,9 @@ test('paused target cancels an outstanding source request',async t=>{
 });
 
 test('queue reorder and undo stay local',async t=>{
-  const {p}=rig(t);await p.start(1);await p.command('queue','POST',{episode_id:2});await p.command('queue','POST',{episode_id:3});
-  await p.command('queue/order','PUT',{ids:[3,2],revision:p.revision});await p.next();
-  assert.equal(p.current.id,3);await p.command('playback/undo','POST');assert.equal(p.current.id,1);
+  const {p}=rig(t);await p.start(1);await p.enqueue(2);await p.enqueue(3);
+  await p.execute({kind:'reorder',ids:[3,2],revision:p.revision});await p.next();
+  assert.equal(p.current.id,3);await p.execute({kind:'undo'});assert.equal(p.current.id,1);
   assert.deepEqual(p.queue.map(e=>e.id),[3,2]);
 });
 
@@ -132,9 +132,9 @@ test('normal playback defaults have no timer and no random fallback',async t=>{
 
 test('sleep widget preserves current audio and ending sleep pauses playback',async t=>{
   const {p,audio}=rig(t,{seconds:0,when_queue_empty:'stop'});await p.start(1);audio.advance(25);
-  const calls=audio.plays;await p.command('playback/sleep','POST');
+  const calls=audio.plays;await p.execute({kind:'sleep'});
   assert.equal(audio.plays,calls);assert.equal(audio.currentTime,25);assert.equal(p.snapshot().sleep_mode,true);
-  assert.equal(p.seconds,900);await p.command('playback/normal','POST');
+  assert.equal(p.seconds,900);await p.execute({kind:'normal'});
   assert.equal(audio.paused,true);assert.equal(audio.currentTime,25);assert.equal(p.seconds,0);assert.equal(p.whenQueueEmpty,'stop');
 });
 
@@ -145,40 +145,40 @@ test('random resumes from zero while queue and explicit episode retain progress'
     return result;
   };
   await p.next();assert.equal(audio.currentTime,0);
-  await p.command('queue','POST',{episode_id:2});await p.next();assert.equal(audio.currentTime,45);
-  await p.command('episodes/play','POST',{episode_id:3});assert.equal(audio.currentTime,45);
+  await p.enqueue(2);await p.next();assert.equal(audio.currentTime,45);
+  await p.execute({kind:'playEpisode',episodeId:3});assert.equal(audio.currentTime,45);
 });
 
 test('empty unheard pool stops and failed sleep start restores normal options',async t=>{
   const {p,request,audio}=rig(t,{seconds:0,when_queue_empty:'stop'});
   p.request=(path,...args)=>path.startsWith('browser/candidates')?Promise.resolve([]):request(path,...args);
-  await assert.rejects(p.command('playback/sleep','POST'),/passende Episode/);
+  await assert.rejects(p.execute({kind:'sleep'}),/passende Episode/);
   assert.equal(p.seconds,0);assert.equal(p.whenQueueEmpty,'stop');assert.equal(audio.plays,0);
 });
 
 test('sleep after normal EOF selects another episode instead of replaying the heard one',async t=>{
   const {p,audio}=rig(t,{seconds:0,when_queue_empty:'stop'});await p.start(1);
   audio.finish();await settled();assert.equal(p.current.id,1);
-  await p.command('playback/sleep','POST');assert.equal(p.current.id,2);assert.equal(audio.currentTime,0);
+  await p.execute({kind:'sleep'});assert.equal(p.current.id,2);assert.equal(audio.currentTime,0);
 });
 
 
 test('UI pause/resume preserves remaining time and extensions; default API behavior still rearms',async t=>{
   const {p,audio}=rig(t);await p.start(1);
-  audio.advance(30);await p.command('playback/toggle','POST',{timer:'preserve'});
+  audio.advance(30);await p.execute({kind:'toggle',timer:'preserve'});
   assert.equal(p.left,870);assert.equal(audio.paused,true);
-  await p.command('timer/extend','POST',{minutes:5});assert.equal(p.left,1170);
+  await p.execute({kind:'extend',minutes:5});assert.equal(p.left,1170);
   audio.advance(10);assert.equal(p.left,1170);
-  await p.command('playback/toggle','POST',{timer:'preserve'});
+  await p.execute({kind:'toggle',timer:'preserve'});
   assert.equal(p.left,1170);audio.advance(5);assert.equal(p.left,1165);
-  await p.command('playback/pause','POST');
-  await p.command('playback/play','POST');assert.equal(p.left,900);
+  await p.execute({kind:'pause'});
+  await p.execute({kind:'play'});assert.equal(p.left,900);
 });
 
 test('UI resume after browser source needs reloading retains time',async t=>{
   const {p,audio}=rig(t);await p.start(1);audio.advance(25);p.pause();
   p.prepared=false;
-  await p.command('playback/play','POST',{timer:'preserve'});
+  await p.execute({kind:'play',timer:'preserve'});
   assert.equal(p.left,875);assert.equal(audio.paused,false);
 });
 
@@ -186,7 +186,7 @@ test('UI resume after browser source needs reloading retains time',async t=>{
 test('UI resume after timer expiry starts a new period',async t=>{
   const {p,audio}=rig(t);await p.start(1);p.seconds=p.left=10;
   audio.advance(11);assert.equal(audio.paused,true);assert.equal(p.left,0);
-  await p.command('playback/toggle','POST',{timer:'preserve'});
+  await p.execute({kind:'toggle',timer:'preserve'});
   assert.equal(audio.paused,false);assert.equal(p.left,10);
 });
 
@@ -200,8 +200,8 @@ test('YouTube enqueue downloads once and waits without consuming sleep time',asy
     return request(path,method,body);
   };
   await p.start(1);audio.advance(12);
-  await p.command('queue','POST',{episode_id:2});
-  await p.command('queue','POST',{episode_id:2});
+  await p.enqueue(2);
+  await p.enqueue(2);
   assert.equal(downloads,1);
   await p.next(false);
   assert.equal(p.waiting.id,2);assert.equal(audio.paused,true);
@@ -237,19 +237,19 @@ test('failed YouTube preparation marks the queue entry and plays the next',async
 test('random switch allows Play without a selected episode and does not arm a sleep timer',async t=>{
   const {p,audio}=rig(t,{seconds:0,when_queue_empty:'stop'});await p.init();
   assert.equal(p.current,null);
-  await p.command('playback/random','PUT',{value:true});
+  await p.execute({kind:'random',enabled:true});
   assert.equal(p.whenQueueEmpty,'random_unheard');assert.equal(p.seconds,0);assert.equal(audio.paused,true);
   await p.play();assert.ok(p.current);assert.equal(audio.paused,false);
-  const id=p.current.id;await p.command('playback/random','PUT',{value:false});
+  const id=p.current.id;await p.execute({kind:'random',enabled:false});
   assert.equal(p.whenQueueEmpty,'stop');assert.equal(p.current.id,id);assert.equal(audio.paused,false);
 });
 
 test('next preserves timer extensions while an explicit default selects a fresh period',async t=>{
   const {p,audio}=rig(t);await p.init();await p.start(1);audio.advance(30);
-  await p.command('timer/extend','POST',{minutes:5});
-  await p.command('queue','POST',{episode_id:2});await p.command('playback/next','POST');
+  await p.execute({kind:'extend',minutes:5});
+  await p.enqueue(2);await p.execute({kind:'next'});
   assert.equal(p.left,1170);assert.equal(p.current.id,2);
-  await p.command('queue','POST',{episode_id:3});await p.command('playback/next','POST',{timer:'default'});
+  await p.enqueue(3);await p.execute({kind:'next',timer:'default'});
   assert.equal(p.left,900);assert.equal(p.current.id,3);
 });
 
@@ -259,7 +259,7 @@ test('a playable queue entry starts without contacting the random endpoint', asy
     assert.ok(!path.startsWith('browser/candidates'));
     return request(path, ...args);
   };
-  await p.command('queue', 'POST', {episode_id: 2});
+  await p.enqueue(2);
   await p.play();
   assert.equal(p.current.id, 2);
   assert.equal(audio.paused, false);
@@ -274,7 +274,7 @@ test('random candidates are requested after the queue has failed', async t => {
     }
     return request(path, ...args);
   };
-  await p.command('queue', 'POST', {episode_id: 2});
+  await p.enqueue(2);
   await p.play();
   const paths = calls.map(call => call.path);
   assert.ok(paths.indexOf('browser/episodes/2/source') < paths.findIndex(path => path.startsWith('browser/candidates')));

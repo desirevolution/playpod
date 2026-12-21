@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- R3: Player in Zustands-/Timerlogik, Warteschlangenspeicher und Ansage-/TTS-Verarbeitung aufgeteilt. Gemeinsame Zufallsauswahl für MPD und Browser; MPD-Wechsel bleiben im Player serialisiert.
+- R3: Typisierte Wiedergabebefehle statt virtueller REST-Pfade im Browser, separater MPD-REST-Adapter, HTTP-Client und Bibliotheksabfragen. Vereinheitlichte Migrationssicherungen, ungenutztes altes Lockfile entfernt; API und Schema 9 bleiben unverändert.
 - R1: konsistentes Python-Lockfile, gruppierte Dependabot-Updates und zusätzlicher `pip check` in CI; Lockfile kann mit `scripts/update-python-lock.sh` neu erzeugt werden.
 - R1: Schema 9 verhindert die automatische Wiedervergabe gelöschter Feed-/Episoden-IDs. Backup, bisherige IDs, Fortschritt, Warteschlange, Download- und Aktivitätsreferenzen bleiben erhalten.
 - R1: verspätete Browser-Antworten überschreiben keine neuere Wiedergabe; Fortschrittsmeldungen prüfen die Episode atomar. Download-Worker toleriert Aufräumfehler und erholt sich von unerwarteten Fehlern.

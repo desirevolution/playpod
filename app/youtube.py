@@ -8,7 +8,7 @@ from urllib.parse import urlsplit, parse_qs
 from . import ytdlp
 from .activity import record
 from .feeds import web_url
-from .player import PlayerError
+from .playback_state import PlayerError
 
 KINDS = ('yt_playlist', 'yt_channel')
 log = logging.getLogger(__name__)
