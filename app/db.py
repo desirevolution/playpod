@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 import json
+import re
+import time
 from pathlib import Path
 import sqlite3
 import threading
@@ -52,7 +54,7 @@ class Database:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version > 8:
+            if version > 9:
                 raise RuntimeError("Diese Datenbank benötigt eine neuere PlayPod-Version.")
             if version == 0:
                 db.executescript(SCHEMA)
@@ -181,10 +183,72 @@ class Database:
                 # A feed-level flag cannot identify which individual episodes to exclude.
                 db.execute('INSERT OR IGNORE INTO schema_migrations VALUES(8)')
                 db.execute('PRAGMA user_version=8')
+            if version < 9:
+                db.commit()
+                backup = Path(path + ".before-v9.sqlite3")
+                if version > 0 and not backup.exists():
+                    dest = sqlite3.connect(backup)
+                    try:
+                        db.backup(dest)
+                    finally:
+                        dest.close()
+                # Rebuild with foreign keys disabled outside the transaction;
+                # preserve all columns, IDs, indexes and incoming references.
+                db.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    for table in ("feeds", "episodes"):
+                        self._upgrade_identity(db, table)
+                    db.execute("CREATE INDEX IF NOT EXISTS episodes_feed_hidden_date ON episodes(feed_id,hidden,published DESC,id DESC)")
+                    db.execute("CREATE INDEX IF NOT EXISTS episodes_hidden_date ON episodes(hidden,published DESC,id DESC)")
+                    db.execute("CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created DESC)")
+                    db.execute("CREATE INDEX IF NOT EXISTS jobs_kind_state_created ON jobs(kind,state,created DESC)")
+                    if db.execute("PRAGMA foreign_key_check").fetchone():
+                        raise RuntimeError("Datenbankmigration: ungültige Fremdschlüssel")
+                    db.execute("INSERT OR IGNORE INTO schema_migrations VALUES(9)")
+                    db.execute("PRAGMA user_version=9")
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+                finally:
+                    db.execute("PRAGMA foreign_keys=ON")
             from .activity import prune
             prune(db)
             # A killed refresh/cleanup job cannot resume halfway; results remain inspectable.
             db.execute("UPDATE jobs SET state='interrupted',error='App wurde neu gestartet' WHERE state='running'")
+
+    @staticmethod
+    def _upgrade_identity(db, table):
+        sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()[0]
+        if "AUTOINCREMENT" in sql.upper():
+            return
+        objects = [r[0] for r in db.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL", (table,))]
+        columns = ','.join('"' + r[1].replace('"', '""') + '"' for r in db.execute(f'PRAGMA table_info({table})'))
+        sql = re.sub(r'^CREATE TABLE (?:IF NOT EXISTS )?["`\[]?' + table + r'["`\]]?', f'CREATE TABLE {table}_v9', sql, count=1, flags=re.I)
+        sql, count = re.subn(r'\bid INTEGER PRIMARY KEY\b', 'id INTEGER PRIMARY KEY AUTOINCREMENT', sql, count=1, flags=re.I)
+        if count != 1:
+            raise RuntimeError("Datenbankmigration: unerwartetes ID-Schema")
+        db.execute(sql)
+        db.execute(f'INSERT INTO {table}_v9({columns}) SELECT {columns} FROM {table}')
+        db.execute(f'DROP TABLE {table}')
+        db.execute(f'ALTER TABLE {table}_v9 RENAME TO {table}')
+        for statement in objects:
+            db.execute(statement)
+
+    def prune_history(self, now=None):
+        """Keep 90 days of history, latest 20 jobs and scheduler references."""
+        from .activity import prune
+        now = time.time() if now is None else now
+        with self.connect() as conn:
+            prune(conn, now)
+            last_full = conn.execute("SELECT value FROM settings WHERE key='rss_last_full_refresh_job'").fetchone()
+            protected = json.loads(last_full[0]) if last_full else ''
+            conn.execute("""DELETE FROM jobs WHERE state<>'running' AND COALESCE(finished,created)<?
+                AND id<>? AND id NOT IN (SELECT id FROM jobs ORDER BY created DESC,rowid DESC LIMIT 20)
+                AND id NOT IN (SELECT id FROM jobs WHERE kind='refresh' ORDER BY created DESC,rowid DESC LIMIT 1)""",
+                (now - 90 * 86400, protected or ''))
 
     @contextmanager
     def connect(self):

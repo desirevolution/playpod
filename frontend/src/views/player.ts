@@ -1,5 +1,6 @@
 import { t, localeTag, localizeMessage, countText } from "../i18n";
 import { html, nothing } from "lit";
+import { clock } from "../clock";
 import { live } from "lit/directives/live.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import type { PlayPodApp } from "../main";
@@ -49,9 +50,9 @@ export function renderPlayer(this: PlayPodApp) {
                 type="range"
                 min="0"
                 max=${s?.duration || e?.duration || 1}
-                .value=${String(this.seekDraft ?? this.displayElapsed)}
+                .value=${clock(() => String(this.seekDraft ?? this.displayElapsed))}
                 aria-label=${t("Wiedergabeposition")}
-                aria-valuetext=${t("{elapsed} von {duration}", { elapsed: fmt(this.displayElapsed), duration: fmt(s?.duration || 0) })}
+                aria-valuetext=${clock(() => t("{elapsed} von {duration}", { elapsed: fmt(this.seekDraft ?? this.displayElapsed), duration: fmt(s?.duration || 0) }))}
                 ?disabled=${!e || this.busy || s?.phase === "announcement"}
                 @input=${(ev: Event) => (this.seekDraft = Number((ev.target as HTMLInputElement).value))}
                 @change=${(ev: Event) => {
@@ -68,7 +69,8 @@ export function renderPlayer(this: PlayPodApp) {
                 }}
               />
               <div class="time">
-                <span>${fmt(this.seekDraft ?? this.displayElapsed)}</span
+                <span
+                  >${clock(() => fmt(this.seekDraft ?? this.displayElapsed))}</span
                 ><span>${fmt(s?.duration || e?.duration || 0)}</span>
               </div>
             </div>
@@ -196,7 +198,7 @@ export function renderPlayer(this: PlayPodApp) {
               s?.state === "play" && s.timer.enabled
                 ? html`<div class="timer-line">
                     <span class="timer-state"
-                      >${fmt(this.displayRemaining) + (s.timer.suspended ? t(" · pausiert für Ansage") : s.phase === "announcement" && !s.timer.run_active ? t(" · ab Episode") : "")}</span
+                      >${clock(() => fmt(this.displayRemaining) + (s.timer.suspended ? t(" · pausiert für Ansage") : s.phase === "announcement" && !s.timer.run_active ? t(" · ab Episode") : ""))}</span
                     ><button
                       data-action="extend"
                       ?disabled=${!s?.timer.enabled || this.busy}
@@ -228,7 +230,7 @@ export function renderPlayer(this: PlayPodApp) {
             ${(s?.sleep_mode ? s.when_queue_empty : this.config?.sleep_defaults.when_queue_empty) === "random" ? t("zufällig aus allen Episoden") : t("zufällig aus nicht gehörten Episoden")}.
           </p>
           <p class="sleep-time">
-            ${s?.sleep_mode ? fmt(this.displayRemaining) : (this.config?.sleep_defaults.minutes || 15) + t(" Minuten")}${s?.sleep_mode && s.state !== "play" ? html`<span class="muted small"> ${t("· pausiert")}</span>` : nothing}
+            ${clock(() => (s?.sleep_mode ? fmt(this.displayRemaining) : (this.config?.sleep_defaults.minutes || 15) + t(" Minuten")))}${s?.sleep_mode && s.state !== "play" ? html`<span class="muted small"> ${t("· pausiert")}</span>` : nothing}
           </p>
           <div class="sleep-actions">
             <button
@@ -338,8 +340,6 @@ export function queueItem(this: PlayPodApp, e: Episode, i: number) {
 export function mini(this: PlayPodApp) {
   const s = this.state!;
   const duration = s.duration || s.current?.duration || 0;
-  const progress =
-    duration > 0 ? Math.min(1, Math.max(0, this.displayElapsed / duration)) : 0;
   return html`<div class="mini-player">
     ${this.cover(s.current)}<button
       class="mini-name"
@@ -350,7 +350,7 @@ export function mini(this: PlayPodApp) {
       ><span
         >${s.phase === "announcement" ? this.announcementLabel + " · " + (s.announcement_kind === "mode" || s.announcement_kind === "custom" ? s.announcement_text : s.current?.podcast || "") : s.current?.podcast || t("Keine Episode ausgewählt")}</span
       ></button
-    >${s.state === "play" && s.timer.enabled ? html`<span class="timer-state">${fmt(this.displayRemaining)}</span>` : nothing}
+    >${s.state === "play" && s.timer.enabled ? html`<span class="timer-state">${clock(() => fmt(this.displayRemaining))}</span>` : nothing}
     <button
       class="icon primary"
       data-action="toggle"
@@ -359,7 +359,7 @@ export function mini(this: PlayPodApp) {
     >
       ${icon(s.state === "play" ? "pause" : "play")}</button
     >${this.button("next", this.nextLabel, "next", undefined, s.state === "error" || !this.canNext)}
-    ${duration > 0 ? html`<div class="mini-progress" aria-hidden="true"><span style=${`transform: scaleX(${progress})`}></span></div>` : nothing}
+    ${duration > 0 ? html`<div class="mini-progress" aria-hidden="true"><span style=${clock(() => `transform: scaleX(${duration > 0 ? Math.min(1, Math.max(0, this.displayElapsed / duration)) : 0})`)}></span></div>` : nothing}
   </div>`;
 }
 

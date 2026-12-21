@@ -21,6 +21,7 @@ import type {
 import { icon } from "./ui";
 import { BrowserPlayer } from "./browser-player";
 import { DisplayClock } from "./display-clock";
+import { Polling } from "./polling";
 import { shortcut } from "./keyboard";
 import { renderPlayer, queueItem, mini } from "./views/player";
 import { renderManagement } from "./views/management";
@@ -54,6 +55,8 @@ export class PlayPodApp extends LitElement {
     job: { state: true },
     message: { state: true },
     connectionError: { state: true },
+    configError: { state: true },
+    jobsError: { state: true },
     busy: { state: true },
     seekDraft: { state: true },
     volumeDraft: { state: true },
@@ -95,6 +98,8 @@ export class PlayPodApp extends LitElement {
   job: Job | null = null;
   message = "";
   connectionError = "";
+  configError = "";
+  jobsError = "";
   busy = false;
   seekDraft: number | null = null;
   volumeDraft: number | null = null;
@@ -112,13 +117,27 @@ export class PlayPodApp extends LitElement {
   activityLatest = 0;
   activitySeen = 0;
   displayClock = new DisplayClock();
-  displayInterval?: number;
+  polling = new Polling();
+  private browserMetadataAt = -Infinity;
+  private indexedDownloads?: DownloadStatus;
+  private downloadsByEpisode = new Map<
+    number,
+    DownloadStatus["items"][number]
+  >();
+  downloadFor(id: number) {
+    if (this.indexedDownloads !== this.downloads) {
+      this.indexedDownloads = this.downloads;
+      this.downloadsByEpisode = new Map(
+        this.downloads.items.map((item) => [item.episode_id, item]),
+      );
+    }
+    return this.downloadsByEpisode.get(id);
+  }
   commandStates = new WeakSet<object>();
   poll?: number;
   searchTimer?: number;
   messageTimer?: number;
   sequence = 0;
-  refreshing = false;
   savingSleep = false;
   pendingCommands = 0;
   commandEpoch = 0;
@@ -199,17 +218,16 @@ export class PlayPodApp extends LitElement {
       void this.updateComplete.then(() =>
         this.querySelector<HTMLButtonElement>('[data-action="sleep"]')?.focus(),
       );
-    this.displayInterval = window.setInterval(() => this.requestUpdate(), 200);
     this.poll = window.setInterval(() => void this.refresh(), 2000);
   }
   disconnectedCallback() {
     super.disconnectedCallback();
     window.removeEventListener("playpod-language", this.onLanguage);
     window.removeEventListener("languagechange", this.onSystemLanguage);
+    this.commandEpoch++;
     this.browser?.dispose();
     window.removeEventListener("pagehide", this.onHide);
     window.clearInterval(this.poll);
-    window.clearInterval(this.displayInterval);
     window.clearTimeout(this.searchTimer);
     window.clearTimeout(this.messageTimer);
     window.removeEventListener("hashchange", this.onRoute);
@@ -361,52 +379,124 @@ export class PlayPodApp extends LitElement {
     clearTimeout(this.messageTimer);
     this.messageTimer = window.setTimeout(() => (this.message = ""), 4500);
   }
-  async refresh() {
-    if (this.refreshing || this.pendingCommands) return;
-    this.refreshing = true;
+  async refresh(force = false) {
+    if (this.pendingCommands) return;
     const epoch = this.commandEpoch;
-    try {
-      const [state, config, jobs, downloads] = await Promise.all([
-        this.api<PlayerState>("state"),
-        this.api<Config>("config"),
-        this.api<Job[]>("jobs"),
-        this.api<DownloadStatus>("downloads"),
-      ]);
-      if (epoch !== this.commandEpoch) return;
-      this.config = config;
-      if (this.target === null) {
-        let saved = "";
+    const current = () => epoch === this.commandEpoch && this.isConnected;
+    const run = (key: string, interval: number, task: () => Promise<void>) =>
+      this.polling.run(key, interval, epoch, task, force);
+    const playerStatus = () =>
+      run("player", 2000, async () => {
         try {
-          saved = localStorage.getItem("playpod.target") || "";
-        } catch {}
-        this.target =
-          !config.mpd_configured || saved === "browser" ? "browser" : "mpd";
-      }
-      if (!config.mpd_configured && this.target === "mpd")
-        this.target = "browser";
-      if (this.target === "browser") {
-        await this.ensureBrowser();
-        this.browser!.sleepDefaults = config.sleep_defaults;
-        await this.browser!.refreshCurrent();
-        if (epoch !== this.commandEpoch) return;
-        this.state = this.browser!.snapshot();
-      } else this.state = state;
-      this.jobs = jobs;
-      this.downloads = downloads;
-      this.connectionError = "";
-      if (this.view === "management") await this.loadManagement();
-      await this.loadActivityStatus();
-      if (this.view === "activity") await this.loadActivity();
-      if (this.dialog?.kind === "cleanup" && this.job)
-        this.job = await this.api<Job>("jobs/" + this.job.id);
-    } catch {
-      if (epoch === this.commandEpoch)
-        this.connectionError = t(
-          "Verbindung zu PlayPod unterbrochen. Status wird erneut abgefragt.",
-        );
-    } finally {
-      this.refreshing = false;
-    }
+          const target = this.target;
+          if (target === "browser") {
+            await this.ensureBrowser();
+            if (!current()) return;
+            const metadataDue =
+              force || performance.now() - this.browserMetadataAt >= 30000;
+            if (metadataDue) this.browserMetadataAt = performance.now();
+            await this.browser!.refreshCurrent(metadataDue);
+            if (current()) this.state = this.browser!.snapshot();
+          } else {
+            const state = await this.rawApi<PlayerState>("state");
+            if (current() && this.target === target) this.state = state;
+          }
+          if (current()) this.connectionError = "";
+        } catch {
+          if (current())
+            this.connectionError = t(
+              "Verbindung zu PlayPod unterbrochen. Status wird erneut abgefragt.",
+            );
+        }
+      });
+
+    const activeDownloads = this.downloads.items.some((d) =>
+      ["queued", "running", "cancel_requested"].includes(d.state),
+    );
+    const activeJobs = this.jobs.some((j) => j.state === "running");
+    await Promise.allSettled([
+      playerStatus(),
+      run("config", this.config ? 60000 : 2000, async () => {
+        try {
+          const config = await this.rawApi<Config>("config");
+          if (!current()) return;
+          this.config = config;
+          this.configError = "";
+          if (this.target === null) {
+            let saved = "";
+            try {
+              saved = localStorage.getItem("playpod.target") || "";
+            } catch {}
+            this.target =
+              !config.mpd_configured || saved === "browser" ? "browser" : "mpd";
+          }
+          if (!config.mpd_configured && this.target === "mpd")
+            this.target = "browser";
+          if (this.target === "browser") {
+            await this.ensureBrowser();
+            if (!current()) return;
+            this.browser!.sleepDefaults = config.sleep_defaults;
+            this.state = this.browser!.snapshot();
+          }
+        } catch {
+          if (current())
+            this.configError = t("Einstellungen konnten nicht geladen werden");
+        }
+      }),
+      run(
+        "downloads",
+        activeDownloads || !this.downloads.enabled || !this.downloads.online
+          ? 2000
+          : 30000,
+        async () => {
+          try {
+            const status = await this.rawApi<DownloadStatus>("downloads");
+            if (current()) this.downloads = status;
+          } catch {
+            if (current())
+              this.downloads = {
+                ...this.downloads,
+                online: false,
+                error: t("Anfrage fehlgeschlagen"),
+              };
+          }
+        },
+      ),
+      run("jobs", activeJobs ? 2000 : 20000, async () => {
+        try {
+          const jobs = await this.rawApi<Job[]>("jobs");
+          if (current()) {
+            this.jobs = jobs;
+            this.jobsError = "";
+          }
+        } catch {
+          if (current())
+            this.jobsError = t(
+              "Hintergrundaufträge konnten nicht geladen werden",
+            );
+        }
+      }),
+      ...(this.view === "management"
+        ? [run("library", 30000, () => this.loadManagement())]
+        : []),
+      run("activity-status", 30000, () => this.loadActivityStatus()),
+      ...(this.view === "activity"
+        ? [run("activity", 30000, () => this.loadActivity())]
+        : []),
+      ...(this.dialog?.kind === "cleanup" && this.job
+        ? [
+            run("cleanup", 2000, async () => {
+              const job = await this.rawApi<Job>("jobs/" + this.job!.id);
+              if (
+                current() &&
+                this.dialog?.kind === "cleanup" &&
+                this.job?.id === job.id
+              )
+                this.job = job;
+            }),
+          ]
+        : []),
+    ]);
   }
   async loadManagement() {
     if (this.view !== "management") return;
@@ -454,11 +544,13 @@ export class PlayPodApp extends LitElement {
     } catch {}
   }
   async loadActivityStatus() {
+    const epoch = this.commandEpoch;
     try {
       this.readActivitySeen();
       const status = await this.rawApi<{ latest: number; unseen: number }>(
         `activity/status?after=${this.activitySeen}`,
       );
+      if (epoch !== this.commandEpoch || !this.isConnected) return;
       this.activityLatest = status.latest;
       this.activityUnseen = status.unseen;
     } catch {
@@ -565,7 +657,7 @@ export class PlayPodApp extends LitElement {
       } finally {
         this.busy = false;
         this.pendingCommands--;
-        if (!this.pendingCommands) await this.refresh();
+        if (!this.pendingCommands) void this.refresh(true);
       }
     };
     this.commandQueue = this.commandQueue.then(run);
@@ -862,7 +954,7 @@ export class PlayPodApp extends LitElement {
       return;
     }
     if (action === "download-delete") {
-      const d = this.downloads.items.find((d) => d.episode_id === id);
+      const d = this.downloadFor(id!);
       this.confirm(
         t("Lokale Kopie löschen?"),
         t(

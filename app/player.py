@@ -1,4 +1,5 @@
 """Serialized, server-side playback control. MPD I/O never runs in SQL transactions."""
+import json
 import logging
 from contextlib import contextmanager
 import threading
@@ -661,14 +662,13 @@ class Player:
         scope = " AND f.favorite=1" if self.mode else ""
         if self.saved['when_queue_empty'] == 'random_unheard':
             scope += ' AND e.completed=0'
-        args = ()
+        args = (json.dumps(list(exclude)), self.saved["episode_id"])
         # Avoid the current episode if there are alternatives; a single-episode library can repeat.
         base = """SELECT e.* FROM episodes e JOIN feeds f ON f.id=e.feed_id
                   LEFT JOIN media_roots r ON r.id=e.media_root_id
                   WHERE e.hidden=0 AND e.random_excluded=0 AND (e.source_type<>'web' OR EXISTS(SELECT 1 FROM downloads d WHERE d.episode_id=e.id AND d.state='ready'))
                   AND (e.url<>'' OR (e.local_source IS NOT NULL AND e.source_present=1 AND r.enabled=1))""" + scope
-        rows = [r for r in self.db.rows(base + " ORDER BY RANDOM()", args) if r["id"] not in exclude]
-        return next((e for e in rows if e["id"] != self.saved["episode_id"]), rows[0] if rows else None)
+        return self.db.one(base + " AND e.id NOT IN (SELECT value FROM json_each(?)) ORDER BY (e.id IS ?) ASC, RANDOM() LIMIT 1", args)
 
     def _advance(self, natural=False, *, restart_timer=False, freeze_timer=False):
         failures = []

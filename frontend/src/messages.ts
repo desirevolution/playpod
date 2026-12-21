@@ -167,6 +167,11 @@ export const english: Record<string, string> = {
   "Nächste Episode: Warteschlange zuerst, sonst zufällig":
     "Next episode: queue first, then random",
   "Anfrage fehlgeschlagen": "Request failed",
+  "Einstellungen konnten nicht geladen werden": "Settings could not be loaded",
+  "Hintergrundaufträge konnten nicht geladen werden":
+    "Background jobs could not be loaded",
+  "Download-Worker unterbrochen": "Download worker interrupted",
+  "Download-Worker nicht aktiv": "Download worker inactive",
   "Verbindung zu PlayPod unterbrochen. Status wird erneut abgefragt.":
     "Connection to PlayPod lost. Retrying status updates.",
   "Titelansage gestartet.": "Title announcement started.",

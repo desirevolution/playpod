@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- R1: konsistentes Python-Lockfile, gruppierte Dependabot-Updates und zusätzlicher `pip check` in CI; Lockfile kann mit `scripts/update-python-lock.sh` neu erzeugt werden.
+- R1: Schema 9 verhindert die automatische Wiedervergabe gelöschter Feed-/Episoden-IDs. Backup, bisherige IDs, Fortschritt, Warteschlange, Download- und Aktivitätsreferenzen bleiben erhalten.
+- R1: verspätete Browser-Antworten überschreiben keine neuere Wiedergabe; Fortschrittsmeldungen prüfen die Episode atomar. Download-Worker toleriert Aufräumfehler und erholt sich von unerwarteten Fehlern.
+- R2: unabhängige Statusabfragen mit adaptiven Intervallen, lokal begrenzte Aktualisierung von Timer/Fortschritt und indexierter Download-Zugriff im Frontend.
+- R2: gebündelte Download-Dateiprüfung, begrenzte Zufallsauswahl, zusätzliche SQLite-Indizes und periodische Aufräumarbeiten (90 Tage, letzte 20 Jobs und Scheduler-Referenzen bleiben erhalten).
 - TTS-Handoff stabilisiert: Titel- und Modus-Generierung gibt die reentrante Player-Sperre während HTTP frei; spätere PlayPod-Steuerbefehle oder externe MPD-Quellenwechsel haben Vorrang. Tatsächliche Podcastposition vor dem Quellenwechsel erneut gesichert.
 - MPD-TTS-Start erkennt nicht abspielbare/0-Sekunden-Titel (2 Sekunden Anlaufzeit) und startet die Episode stattdessen direkt; fehlgeschlagene freie Ansagen werden als `failed` erfasst und die vorherige Wiedergabe wiederhergestellt.
 - TTS-Wiedergabezeitlimit berücksichtigt bei langen Texten eine Schätzung und die von MPD erkannte Audiodauer. HTTP-Timeout, Statuscodes, Transportfehler und ungültige Antworten werden ohne Textinhalte oder Audio-URLs protokolliert.

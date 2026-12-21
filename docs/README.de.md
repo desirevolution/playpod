@@ -92,3 +92,11 @@ Bei einer leeren Sammlung zeigt die Bibliothek nach erfolgreichem Abruf die Anza
 ### Pause und Wiedergabeende
 
 Ein eigener Stop-Button ist nicht erforderlich: Pause hält Wiedergabe und UI-Timer an und behält die Position. Nach einer fertigen Episode ohne Fortsetzung zeigt der Player „Wiedergabe beendet“, sonst bei fehlender Wiedergabe „Keine Wiedergabe“. Die API-State-Werte bleiben unverändert. Im leeren Player führt der einzige Episoden-Auswahlzugang über die Warteschlange; der doppelte Button in der Player-Kachel entfällt.
+
+### Stabilitäts- und Performance-Update (R1/R2)
+
+Datenbankschema 9 verhindert die automatische Wiedervergabe gelöschter Feed- und Episoden-IDs. Bestehende IDs und Referenzen bleiben erhalten. Vor dem Upgrade wird automatisch eine `.before-v9.sqlite3`-Sicherung angelegt. IDs, die bereits vor dem Upgrade gelöscht bzw. wiederverwendet wurden, lassen sich rückwirkend nicht rekonstruieren. Bei einer Rückkehr zu älterem Code muss die passende Sicherung wiederhergestellt werden.
+
+Der Player wird weiterhin alle 2 Sekunden aktualisiert. Aktive Downloads und Aufträge ebenfalls; inaktive Daten werden seltener aktualisiert (Downloads 30 s, Aufträge 20 s, Konfiguration 60 s, Bibliothek/Aktivität 30 s). Bedienaktionen aktualisieren sofort. Aufträge älter als 90 Tage werden periodisch bereinigt, außer laufende Aufträge, die letzten 20 und Scheduler-Referenzen.
+
+Python-Abhängigkeiten gemeinsam mit `sh scripts/update-python-lock.sh` (uv) aktualisieren und anschließend `pip check` sowie die Tests ausführen.

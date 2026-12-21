@@ -10,7 +10,6 @@ def prune(conn, now=None):
 
 def record(conn, kind, *, episode_id=None, feed_id=None, count=1, target='', key=None, now=None):
     now = time.time() if now is None else now
-    prune(conn, now)
     if episode_id is not None:
         row = conn.execute('SELECT e.title,COALESCE(f.display_title,f.title),e.feed_id FROM episodes e JOIN feeds f ON f.id=e.feed_id WHERE e.id=?', (episode_id,)).fetchone()
         if not row:
@@ -26,7 +25,7 @@ def record(conn, kind, *, episode_id=None, feed_id=None, count=1, target='', key
 
 
 def listing(db, kind='all', before=None, limit=50):
-    clauses, args = [], []
+    clauses, args = ["a.created>=?"], [time.time()-RETENTION_SECONDS]
     if kind == 'new':
         clauses.append("a.kind IN ('episode_added','feed_added')")
     elif kind == 'completed':
@@ -36,7 +35,6 @@ def listing(db, kind='all', before=None, limit=50):
         args.append(before)
     where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
     with db.connect() as conn:
-        prune(conn)
         rows = [dict(row) for row in conn.execute('''SELECT a.id,a.kind,a.created,a.episode_id,a.feed_id,a.count,a.target,
             COALESCE(e.title,a.title) AS title, COALESCE(f.display_title,f.title,a.podcast) AS podcast, e.random_excluded
             FROM activity a LEFT JOIN episodes e ON e.id=a.episode_id

@@ -154,3 +154,11 @@ Database schema 8 stores shuffle exclusions per episode. The upgrade creates a `
 
 
 Empty legacy YouTube imports can recover by refreshing the existing collection after updating. Discovered IDs and deliberately omitted initial-limit IDs are now tracked separately. Later-public videos can be imported without treating them as already imported. Empty collections expose import counts and concrete extraction errors in the library; successful checks log found/excluded/unavailable/limited/added/stored counts. A collector result with no entries but a positive declared video count is rejected rather than used for removals.
+
+### Reliability and performance update (R1/R2)
+
+Database schema 9 prevents automatic reuse of deleted feed and episode IDs while preserving all current IDs and references. Existing databases receive a `.before-v9.sqlite3` backup. IDs already deleted or reused before the migration cannot be reconstructed. Downgrading requires restoring the matching backup.
+
+Player polling remains at 2 seconds, as does polling for active downloads/jobs. Idle data is refreshed less often (downloads 30s, jobs 20s, configuration 60s, library/activity 30s); commands immediately refresh. Jobs older than 90 days are periodically pruned, except running jobs, the latest 20 and scheduler references.
+
+Use `sh scripts/update-python-lock.sh` (uv) to resolve direct/transitive Python dependencies together, then run `pip check` and tests.

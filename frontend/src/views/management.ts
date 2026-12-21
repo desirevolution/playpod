@@ -75,6 +75,7 @@ export function renderManagement(this: PlayPodApp) {
         ><span class="mobile-label">${t("Podcast")}</span>
       </button>
     </div>
+    ${this.jobsError ? html`<p class="notice error-tag" role="alert">${this.jobsError}</p>` : nothing}
     ${this.downloads.error ? html`<p class="notice error-tag" role="alert">${localizeMessage(this.downloads.error)}</p>` : nothing}
     ${this.jobs.filter((j) => j.state === "running").map((j) => html`<p class="notice" role="status">${j.kind === "refresh" ? t("Feedaktualisierung") : j.kind === "media" ? t("Lokale Verzeichnisse") : t("URL-Prüfung")} · ${j.progress}/${j.total}</p>`)}
     <div class="library-layout">
@@ -215,7 +216,7 @@ export function renderManagement(this: PlayPodApp) {
                   class="primary"
                   data-action="play"
                   data-id=${e.id}
-                  ?disabled=${this.busy || (e.source_type === "web" && !this.downloads.items.some((d) => d.episode_id === e.id && d.state === "ready"))}
+                  ?disabled=${this.busy || (e.source_type === "web" && this.downloadFor(e.id)?.state !== "ready")}
                 >
                   ${icon("play")}<span>${t("Abspielen")}</span>
                 </button>
@@ -285,7 +286,7 @@ function feedActions(this: PlayPodApp, f: Feed) {
   </div>`;
 }
 export function downloadInfo(this: PlayPodApp, e: Episode) {
-  const d = this.downloads.items.find((d) => d.episode_id === e.id);
+  const d = this.downloadFor(e.id);
   if (!d) return nothing;
   const amount = `${(d.received / 1048576).toLocaleString(localeTag(), { maximumFractionDigits: 1 })} MB`;
   const text =
@@ -319,7 +320,7 @@ export function downloadInfo(this: PlayPodApp, e: Episode) {
 
 function downloadButton(this: PlayPodApp, e: Episode) {
   if (!this.downloads.enabled || !e.url || e.local_source) return nothing;
-  const d = this.downloads.items.find((d) => d.episode_id === e.id);
+  const d = this.downloadFor(e.id);
   if (d?.state === "ready" || d?.state === "missing")
     return html`<button
         class="ghost danger"

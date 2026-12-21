@@ -281,3 +281,21 @@ test('random candidates are requested after the queue has failed', async t => {
   assert.ok(p.queue[0].queue_error);
   assert.equal(p.current.id, 1);
 });
+
+test('late pending source metadata never replaces newer playback', async t => {
+  const {p,request,audio}=rig(t);
+  let resolveOld;
+  p.request=async(path,...args)=>{
+    if(path==='browser/episodes/1/source') throw Object.assign(new Error('pending'),{code:'download_pending'});
+    if(path==='episodes/1') return new Promise(resolve=>{resolveOld=resolve;});
+    return request(path,...args);
+  };
+  const old=p.start(1);
+  await settled();
+  await p.start(2);
+  resolveOld({id:1,title:'old',duration:100,position:0});
+  assert.equal(await old,false);
+  assert.equal(p.current.id,2);
+  assert.equal(audio.src,'/media/2');
+  await p.progressChain;
+});

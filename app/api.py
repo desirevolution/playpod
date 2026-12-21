@@ -4,6 +4,7 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+import time
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -30,7 +31,7 @@ from .media import MediaLibrary, MediaError
 from .downloads import Downloads
 from .youtube import YouTubeCatalog, KINDS as YOUTUBE_KINDS
 from .contracts import YouTubeInput
-from .activity import listing, prune
+from .activity import listing, RETENTION_SECONDS
 
 
 
@@ -329,8 +330,7 @@ def create_app(settings=None, *, mpd=None, notifications=None, background=True):
     @app.get('/api/v1/activity/status', response_model=ActivityStatusResult)
     def activity_status(after: int = Query(0, ge=0)):
         with db.connect() as conn:
-            prune(conn)
-            row = conn.execute('SELECT COALESCE(MAX(id),0) AS latest,COUNT(CASE WHEN id>? THEN 1 END) AS unseen FROM activity', (after,)).fetchone()
+            row = conn.execute('SELECT COALESCE(MAX(id),0) AS latest,COUNT(CASE WHEN id>? THEN 1 END) AS unseen FROM activity WHERE created>=?', (after, time.time()-RETENTION_SECONDS)).fetchone()
             return dict(row)
 
     @app.get('/api/v1/episodes/{episode_id}/location', response_model=EpisodeLocationResult)
@@ -387,8 +387,11 @@ def create_app(settings=None, *, mpd=None, notifications=None, background=True):
     @app.get("/api/v1/downloads", response_model=DownloadStatusResult)
     def download_status():
         result = downloads.status()
+        in_use = downloads.browser_in_use_ids()
+        if player.saved.get('source_kind') == 'local' and player.last_song:
+            in_use.add(player.saved['episode_id'])
         for item in result['items']:
-            item['in_use'] = downloads.browser_in_use(item['episode_id']) or (player.saved['episode_id'] == item['episode_id'] and player.saved.get('source_kind') == 'local' and bool(player.last_song))
+            item['in_use'] = item['episode_id'] in in_use
         return result
 
     def accepted_download(task):

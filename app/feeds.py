@@ -226,8 +226,12 @@ class FeedJobs:
             return
 
         def loop():
+            next_prune = 0
             while not self.stop_event.is_set():
                 try:
+                    if time.monotonic() >= next_prune:
+                        self.db.prune_history()
+                        next_prune = time.monotonic() + 3600
                     delay = self._schedule_once()
                 except Exception:
                     # A temporary database/scheduling error must not kill the worker.

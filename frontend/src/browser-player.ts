@@ -306,13 +306,15 @@ export class BrowserPlayer {
     this.save();
     this.changed();
   }
-  async refreshCurrent() {
+  async refreshCurrent(refreshMetadata = true) {
     if (this.waiting && this.active && !this.preparing) {
       const waiting = this.waiting;
       this.preparing = true;
+      const generation = this.generation + 1;
       try {
         await this.start(waiting.id, waiting.manual, waiting.fromStart);
       } catch (error) {
+        if (generation !== this.generation) return;
         this.waiting = null;
         if ((error as Error).name !== "NotAllowedError") {
           const entry = this.queue.find((e) => e.id === waiting.id);
@@ -327,10 +329,12 @@ export class BrowserPlayer {
     if (!this.current) return;
     if (this.active && this.prepared && Date.now() - this.lastReport > 10000)
       this.report();
+    if (!refreshMetadata) return;
     const id = this.current.id;
+    const generation = this.generation;
     try {
       const e = await this.request<Episode>("episodes/" + id);
-      if (this.current?.id === id)
+      if (generation === this.generation && this.current?.id === id)
         this.current = {
           ...e,
           duration:
@@ -341,6 +345,7 @@ export class BrowserPlayer {
     } catch (e) {
       if (
         (e as Error & { status?: number }).status === 404 &&
+        generation === this.generation &&
         this.current?.id === id
       ) {
         this.pause();
@@ -369,10 +374,19 @@ export class BrowserPlayer {
     } catch (error) {
       if (gen !== this.generation) return false;
       if ((error as Error & { code?: string }).code === "download_pending") {
-        this.current =
-          this.queue.find((e) => e.id === id) ||
-          (await this.request<Episode>("episodes/" + id));
+        let pending: Episode;
+        try {
+          pending =
+            this.queue.find((e) => e.id === id) ||
+            (await this.request<Episode>("episodes/" + id));
+        } catch (e) {
+          if (gen !== this.generation) return false;
+          throw e;
+        }
         if (gen !== this.generation) return false;
+        this.current = pending;
+        this.playbackId = "";
+        this.pendingSeek = false;
         this.waiting = { id, manual, fromStart };
         this.prepared = false;
         this.position = 0;
@@ -542,14 +556,19 @@ export class BrowserPlayer {
       }
 
       const gen = this.generation;
+      const candidateQuery = new URLSearchParams({
+        favorites_only: String(this.favorites),
+        selection: this.whenQueueEmpty,
+        limit: "5",
+      });
+      if (this.current) candidateQuery.set("current", String(this.current.id));
+      for (const e of this.queue)
+        candidateQuery.append("exclude", String(e.id));
       const candidates =
         this.whenQueueEmpty === "stop"
           ? []
           : await this.request<{ id: number }[]>(
-              "browser/candidates?favorites_only=" +
-                this.favorites +
-                "&selection=" +
-                this.whenQueueEmpty,
+              "browser/candidates?" + candidateQuery,
             );
       if (gen !== this.generation) return;
       const failed = new Set(this.queue.map((e) => e.id));

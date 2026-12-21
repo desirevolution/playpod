@@ -20,6 +20,8 @@ export function renderConfig(this: PlayPodApp) {
       maximumFractionDigits: 1,
     }) + " MB";
   return html`<section class="settings-view" aria-label=${t("Einstellungen")}>
+    ${this.configError ? html`<p class="notice error-tag" role="alert">${t("Einstellungen")}: ${this.configError}</p>` : nothing}
+    ${this.jobsError ? html`<p class="notice error-tag" role="alert">${this.jobsError}</p>` : nothing}
     <article class="panel language-panel">
       <label for="language">${t("Sprache")}</label>
       <select

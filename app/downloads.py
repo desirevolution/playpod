@@ -3,6 +3,7 @@ import os
 import hashlib
 import html
 import importlib.util
+import logging
 import shutil
 import re
 from pathlib import Path
@@ -19,6 +20,9 @@ from .media import AUDIO_EXTENSIONS
 from .player import PlayerError
 from .ytdlp import extract
 from .activity import record
+
+
+log = logging.getLogger(__name__)
 
 
 class Cancelled(Exception):
@@ -42,26 +46,41 @@ class Downloads:
         self.browser_leases = {}
         self.stop = threading.Event()
         self.thread = None
+        self.worker_error = ""
         self.on_change = lambda: None
         db.execute("UPDATE feeds SET title='YouTube · Einzelimporte' WHERE url='playpod-links://manual' AND title IN ('Einzelne Links','Linkimporte','YT-Importe')")
         db.execute("UPDATE downloads SET state='queued',received=0,total=NULL WHERE state='running'")
         db.execute("UPDATE downloads SET state='cancelled' WHERE state='cancel_requested'")
 
     def status(self):
-        for row in self.db.rows("SELECT id FROM downloads WHERE state='ready'"):
-            try:
-                self.file(row['id'])
-            except PlayerError:
-                pass
-        items = self.db.rows('SELECT d.*,e.title,e.source_type,COALESCE(f.display_title,f.title) AS podcast FROM downloads d JOIN episodes e ON e.id=d.episode_id JOIN feeds f ON f.id=e.feed_id ORDER BY d.updated DESC')
-        files = self.managed_files()
-        known = {r['id'] for r in self.db.rows('SELECT id FROM downloads')}
-        ready = [row for row in items if row['state'] == 'ready']
-        return {'enabled': True, 'online': True, 'error': '', 'ytdlp_enabled': self.ytdlp_enabled,
-                'storage': {'count': len(ready), 'bytes': sum(r['received'] for r in ready),
-                            'free_bytes': shutil.disk_usage(self.directory).free,
-                            'orphan_bytes': sum(size for path, size in files if path.stem not in known)},
-                'items': items}
+        # One directory scan and one SQL transaction, rather than a connection
+        # and a series of filesystem probes for every ready download.
+        with self.lock:
+            files = self.managed_files()
+            sizes = {}
+            for path, size in files:
+                sizes.setdefault(path.stem, set()).add(size)
+            free_bytes = shutil.disk_usage(self.directory).free
+            with self.db.connect() as conn:
+                items = [dict(row) for row in conn.execute(
+                    'SELECT d.*,e.title,e.source_type,COALESCE(f.display_title,f.title) AS podcast '
+                    'FROM downloads d JOIN episodes e ON e.id=d.episode_id JOIN feeds f ON f.id=e.feed_id ORDER BY d.updated DESC')]
+                missing = []
+                for item in items:
+                    if item['state'] == 'ready' and (item['received'] <= 0 or item['received'] not in sizes.get(item['id'], ())):
+                        item.update(state='missing', error='Lokale Datei fehlt oder wurde geändert')
+                        missing.append((item['id'],))
+                if missing:
+                    conn.executemany("UPDATE downloads SET state='missing',error='Lokale Datei fehlt oder wurde geändert' WHERE id=? AND state='ready'", missing)
+            known = {item['id'] for item in items}
+            ready = [row for row in items if row['state'] == 'ready']
+            online = (self.thread is None or self.thread.is_alive()) and not self.worker_error
+            return {'enabled': True, 'online': online, 'error': self.worker_error or ('' if online else 'Download-Worker nicht aktiv'),
+                    'ytdlp_enabled': self.ytdlp_enabled,
+                    'storage': {'count': len(ready), 'bytes': sum(r['received'] for r in ready),
+                                'free_bytes': free_bytes,
+                                'orphan_bytes': sum(size for path, size in files if path.stem not in known)},
+                    'items': items}
 
     def task(self, id_):
         try:
@@ -148,9 +167,13 @@ class Downloads:
                 else:
                     self.browser_leases.pop(session, None)
 
-    def browser_in_use(self, episode_id):
+    def browser_in_use_ids(self):
         with self.lock:
-            return any(ep == episode_id and until > time.monotonic() for ep, until in self.browser_leases.values())
+            now = time.monotonic()
+            return {ep for ep, until in self.browser_leases.values() if until > now}
+
+    def browser_in_use(self, episode_id):
+        return episode_id in self.browser_in_use_ids()
 
     def remove_copy(self, episode_id):
         with self.lock:
@@ -204,7 +227,7 @@ class Downloads:
                 committed = True
         finally:
             if not committed:
-                final.unlink(missing_ok=True)
+                self._safe_unlink(final)
             shutil.rmtree(folder, ignore_errors=True)
 
     def cancel(self, episode_id):
@@ -306,7 +329,7 @@ class Downloads:
             self.db.execute("UPDATE downloads SET state=CASE WHEN state='cancel_requested' THEN 'cancelled' ELSE 'queued' END,received=0,total=NULL WHERE id=? AND state IN ('running','cancel_requested')", (id_,))
         except Exception as exc:
             # Free an incomplete file before persisting a disk-full error.
-            part.unlink(missing_ok=True)
+            self._safe_unlink(part)
             if isinstance(exc, requests.HTTPError):
                 message = f'Quelle antwortet mit HTTP {exc.response.status_code}'
             elif isinstance(exc, requests.RequestException):
@@ -318,18 +341,43 @@ class Downloads:
             state = 'queued' if self.stop.is_set() else 'error'
             self.db.execute("UPDATE downloads SET state=?,error=? WHERE id=? AND state='running'", (state, '' if state == 'queued' else message, id_))
             if final is not None:
-                final.unlink(missing_ok=True)
+                self._safe_unlink(final)
         finally:
-            part.unlink(missing_ok=True)
+            self._safe_unlink(part)
             self.db.execute("UPDATE downloads SET state='cancelled' WHERE id=? AND state='cancel_requested'", (id_,))
             self.on_change()
         return True
 
+    @staticmethod
+    def _safe_unlink(path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("Temporäre Download-Datei konnte nicht entfernt werden: %s", path, exc_info=True)
+
     def start(self):
+        if self.thread and self.thread.is_alive():
+            return
         def loop():
+            recover = False
             while not self.stop.is_set():
-                if not self.run_one():
-                    self.stop.wait(.5)
+                try:
+                    if recover:
+                        with self.lock:
+                            self.db.execute("UPDATE downloads SET state='error',error='Download-Worker unterbrochen' WHERE state='running'")
+                            self.db.execute("UPDATE downloads SET state='cancelled' WHERE state='cancel_requested'")
+                        recover = False
+                        self.worker_error = ""
+                    if not self.run_one():
+                        self.stop.wait(.5)
+                except Exception:
+                    # Even a transient SQLite/file operation failure must not
+                    # permanently stop processing subsequent jobs.
+                    log.exception("Download-Worker: unerwarteter Fehler")
+                    recover = True
+                    self.worker_error = "Download-Worker unterbrochen"
+                    self.stop.wait(2)
+
         self.thread = threading.Thread(target=loop, daemon=True, name='downloads')
         self.thread.start()
 
