@@ -1,5 +1,7 @@
 import { t, localeTag, localizeMessage, countText } from "../i18n";
 import { html, nothing } from "lit";
+import { repeat } from "lit/directives/repeat.js";
+import { moveQueueItem, playbackStatus, timerStatus } from "../presentation";
 import { clock } from "../clock";
 import { live } from "lit/directives/live.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
@@ -10,6 +12,7 @@ import { downloadInfo } from "./management";
 export function renderPlayer(this: PlayPodApp) {
   const s = this.state,
     e = s?.current;
+  const timerLabel = timerHint(s);
   const timerPresets = [0, 15, 30, 45, 60];
   if (s && !timerPresets.includes(s.timer.minutes)) {
     timerPresets.push(s.timer.minutes);
@@ -114,6 +117,7 @@ export function renderPlayer(this: PlayPodApp) {
             class=${"ghost small " + (s?.favorites_only ? "on" : "")}
             data-action="mode"
             aria-pressed=${!!s?.favorites_only}
+            ?disabled=${!s || this.busy}
           >
             ${icon("star")}${s?.favorites_only ? t("Nur Favoriten") : t("Alle Podcasts")}
           </button>
@@ -156,7 +160,7 @@ export function renderPlayer(this: PlayPodApp) {
                 <label for="timer">${t("Sleep-Timer")}</label
                 ><select
                   id="timer"
-                  ?disabled=${this.busy}
+                  ?disabled=${!s || this.busy}
                   @change=${(ev: Event) => {
                     const minutes = Number(
                       (ev.target as HTMLSelectElement).value,
@@ -199,10 +203,10 @@ export function renderPlayer(this: PlayPodApp) {
               </div>
             </div>
             ${
-              s?.state === "play" && s.timer.enabled
+              s?.timer.enabled
                 ? html`<div class="timer-line">
                     <span class="timer-state"
-                      >${clock(() => fmt(this.displayRemaining) + (s.timer.suspended ? t(" · pausiert für Ansage") : s.phase === "announcement" && !s.timer.run_active ? t(" · ab Episode") : ""))}</span
+                      >${clock(() => fmt(this.displayRemaining))}${timerLabel ? html`<small>${timerLabel}</small>` : nothing}</span
                     ><button
                       data-action="extend"
                       ?disabled=${!s?.timer.enabled || this.busy}
@@ -234,13 +238,13 @@ export function renderPlayer(this: PlayPodApp) {
             ${(s?.sleep_mode ? s.when_queue_empty : this.config?.sleep_defaults.when_queue_empty) === "random" ? t("zufällig aus allen Episoden") : t("zufällig aus nicht gehörten Episoden")}.
           </p>
           <p class="sleep-time">
-            ${clock(() => (s?.sleep_mode ? fmt(this.displayRemaining) : (this.config?.sleep_defaults.minutes || 15) + t(" Minuten")))}${s?.sleep_mode && s.state !== "play" ? html`<span class="muted small"> ${t("· pausiert")}</span>` : nothing}
+            ${clock(() => (s?.sleep_mode ? fmt(this.displayRemaining) : (this.config?.sleep_defaults.minutes || 15) + t(" Minuten")))}${s?.sleep_mode && timerLabel ? html`<span class="muted small sleep-timer-label">${timerLabel}</span>` : nothing}
           </p>
           <div class="sleep-actions">
             <button
               class="primary sleep-start"
               data-action="sleep"
-              ?disabled=${this.busy || s?.state === "error"}
+              ?disabled=${!s || this.busy || s.state === "error"}
             >
               ${icon(s?.sleep_mode && s.state === "play" ? "pause" : "play")}${!s?.sleep_mode ? t("Einschlafen starten") : s.state === "play" ? t("Pause") : t("Fortsetzen")}
             </button>
@@ -263,7 +267,7 @@ export function renderPlayer(this: PlayPodApp) {
                 ${countText(s?.queue.length || 0, "{count} Episode", "{count} Episoden")}
                 ·
                 ${Math.round((s?.queue || []).reduce((sum, e) => sum + e.duration, 0) / 60)}
-                ${t("Min.")}${s?.queue.some((e) => !e.duration) ? " + unbekannte Dauer" : ""}
+                ${t("Min.")}${s?.queue.some((e) => !e.duration) ? " + " + t("unbekannte Dauer") : ""}
               </p>
             </div>
             <button
@@ -275,7 +279,15 @@ export function renderPlayer(this: PlayPodApp) {
             </button>
           </div>
           <div class="list">
-            ${s?.queue.length ? s.queue.map((ep, i) => this.queueItem(ep, i)) : html`<div class="empty">${t("Warteschlange leer.")}</div>`}
+            ${
+              s?.queue.length
+                ? repeat(
+                    s.queue,
+                    (ep) => ep.id,
+                    (ep, i) => this.queueItem(ep, i),
+                  )
+                : html`<div class="empty">${t("Warteschlange leer.")}</div>`
+            }
           </div>
           <details class="help-details">
             <summary>${t("Wiedergaberegeln")}</summary>
@@ -302,20 +314,33 @@ export function renderPlayer(this: PlayPodApp) {
 export function queueItem(this: PlayPodApp, e: Episode, i: number) {
   return html`<article
     class="queue-item"
-    draggable="true"
+    draggable=${String(!this.busy)}
     @dragstart=${(ev: DragEvent) => {
+      if (this.busy) {
+        ev.preventDefault();
+        return;
+      }
       this.dragId = e.id;
       ev.dataTransfer?.setData("text/plain", String(e.id));
+      if (ev.dataTransfer) ev.dataTransfer.effectAllowed = "move";
     }}
-    @dragover=${(ev: DragEvent) => ev.preventDefault()}
+    @dragend=${() => {
+      this.dragId = null;
+    }}
+    @dragover=${(ev: DragEvent) => {
+      if (this.dragId !== null && !this.busy) ev.preventDefault();
+    }}
     @drop=${(ev: DragEvent) => {
       ev.preventDefault();
       const id = this.dragId;
       this.dragId = null;
-      if (!id || id === e.id || !this.state) return;
-      const ids = this.state.queue.map((e) => e.id).filter((x) => x !== id);
-      ids.splice(ids.indexOf(e.id), 0, id);
-      void this.perform(() => this.order(ids));
+      if (id === null || !this.state || this.busy) return;
+      const ids = moveQueueItem(
+        this.state.queue.map((e) => e.id),
+        id,
+        e.id,
+      );
+      if (ids) void this.perform(() => this.order(ids));
     }}
   >
     <div class="item-top">
@@ -344,17 +369,21 @@ export function queueItem(this: PlayPodApp, e: Episode, i: number) {
 export function mini(this: PlayPodApp) {
   const s = this.state!;
   const duration = s.duration || s.current?.duration || 0;
+  const hint = timerHint(s);
+  const miniTitle =
+    s.current?.title ||
+    (s.phase === "announcement" ? this.announcementLabel : t("Player öffnen"));
   return html`<div class="mini-player">
     ${this.cover(s.current)}<button
       class="mini-name"
-      title=${s.current?.title || t("Player öffnen")}
+      title=${miniTitle}
       @click=${() => this.navigate("player")}
     >
-      <strong>${s.current?.title || t("Player öffnen")}</strong
+      <strong>${miniTitle}</strong
       ><span
         >${s.phase === "announcement" ? this.announcementLabel + " · " + (s.announcement_kind === "mode" || s.announcement_kind === "custom" ? s.announcement_text : s.current?.podcast || "") : s.current?.podcast || t("Keine Episode ausgewählt")}</span
       ></button
-    >${s.state === "play" && s.timer.enabled ? html`<span class="timer-state">${clock(() => fmt(this.displayRemaining))}</span>` : nothing}
+    >${s.timer.enabled ? html`<span class="mini-timer" role="img" title=${t("Sleep-Timer") + (hint ? ": " + hint : "")} aria-label=${clock(() => t("Sleep-Timer") + ": " + fmt(this.displayRemaining) + (hint ? " · " + hint : ""))}>${icon("moon")}<span>${clock(() => fmt(this.displayRemaining))}</span></span>` : nothing}
     <button
       class="icon primary"
       data-action="toggle"
@@ -367,30 +396,69 @@ export function mini(this: PlayPodApp) {
   </div>`;
 }
 
+function timerHint(s: PlayPodApp["state"]) {
+  switch (timerStatus(s)) {
+    case "waiting":
+      return t("Wartet auf Download");
+    case "suspended":
+      return t("Pausiert für Ansage");
+    case "afterAnnouncement":
+      return t("Start nach Ansage");
+    case "paused":
+      return t("Pausiert");
+    case "ready":
+      return t("Bereit");
+    case "expired":
+      return t("Timer abgelaufen");
+    default:
+      return "";
+  }
+}
+
 function playbackTarget(this: PlayPodApp) {
   const state = this.state;
+  const status = playbackStatus(state);
+  const label = {
+    connecting: t("Verbindung wird aufgebaut"),
+    error: t("Wiedergabe nicht verfügbar"),
+    waiting: t("Wartet auf Download"),
+    announcementPaused: this.announcementLabel + t(" pausiert"),
+    announcement: this.announcementLabel + t(" läuft"),
+    playing: t("Wiedergabe läuft"),
+    finished: t("Wiedergabe beendet"),
+    paused: t("Pausiert"),
+    idle: t("Keine Wiedergabe"),
+  }[status];
   return html`<div class="playback-target">
-    <span class="badge playback-status"
-      >${state?.waiting_download ? t("Wartet auf Download") : state?.phase === "announcement" ? (state.state === "pause" ? this.announcementLabel + t(" pausiert") : this.announcementLabel + t(" läuft")) : state?.state === "play" ? t("Wiedergabe läuft") : state?.current?.completed ? t("Wiedergabe beendet") : state?.state === "pause" ? t("Pausiert") : t("Keine Wiedergabe")}</span
+    <span class="playback-status status-${status}" role="status"
+      ><span class="status-dot" aria-hidden="true"></span>${label}</span
     >
     ${
       this.config?.mpd_configured
-        ? html`<div class="target-control">
-            <button
-              type="button"
-              class="target-switch"
-              ?disabled=${this.pendingCommands > 0}
-              role="switch"
-              aria-labelledby="target-label"
-              aria-checked=${this.target === "browser"}
-              @click=${() => void this.perform(() => this.selectTarget(this.target === "browser" ? "mpd" : "browser"), true)}
-            >
-              <span class="switch-track" aria-hidden="true"><span></span></span>
-              <span id="target-label">${t("In diesem Browser abspielen")}</span>
-            </button>
+        ? html`<div
+            class="target-selector"
+            role="group"
+            aria-label=${t("Wiedergabeziel")}
+          >
+            ${(["mpd", "browser"] as const).map(
+              (target) =>
+                html`<button
+                  type="button"
+                  aria-pressed=${this.target === target}
+                  ?disabled=${this.pendingCommands > 0 || !this.target}
+                  @click=${() => {
+                    if (this.target !== target)
+                      void this.perform(() => this.selectTarget(target), true);
+                  }}
+                >
+                  ${target === "mpd" ? "MPD" : t("Dieser Browser")}
+                </button>`,
+            )}
           </div>`
-        : html`<span class="badge">${t("Dieser Browser")}</span>`
+        : html`<span class="target-selector-label"
+            >${this.config ? t("Dieser Browser") : ""}</span
+          >`
     }
-    ${this.config?.mpd_configured ? html`<span class="target-hint">${this.target === "browser" ? t("Eigene Queue · MPD läuft unabhängig") : "MPD"}</span>` : nothing}
+    ${this.config?.mpd_configured && this.target === "browser" ? html`<span class="target-hint">${t("Eigene Queue · MPD läuft unabhängig")}</span>` : nothing}
   </div>`;
 }

@@ -1,4 +1,5 @@
 import { PAGE_SIZE } from "../library";
+import { episodePrimaryAction } from "../presentation";
 import { t, localeTag, localizeMessage, countText } from "../i18n";
 import { html, nothing } from "lit";
 import { repeat } from "lit/directives/repeat.js";
@@ -7,6 +8,20 @@ import type { Episode, Feed } from "../types";
 import { fmt, date, icon, randomExclusionButton } from "../ui";
 export function renderManagement(this: PlayPodApp) {
   const selected = this.feeds.find((f) => f.id === this.feedFilter);
+  const ready = this.libraryReady;
+  const queued = new Set(this.state?.queue.map((e) => e.id));
+  const filters = [
+    ["all", t("Alle")],
+    ["marked", t("Für später")],
+    ["new", t("Ungehört")],
+    ["started", t("Angespielt")],
+    ["completed", t("Gehört")],
+    ["local", t("Lokale Medien")],
+    ["downloaded", t("Heruntergeladen")],
+    ["hidden", t("Ausgeblendet")],
+  ];
+  const reset = () =>
+    this.changeLibrary({ query: "", filter: "all", feedFilter: null });
   const choose = async (id: number | null) => {
     const picker =
       this.renderRoot.querySelector<HTMLDetailsElement>(".podcast-picker");
@@ -14,10 +29,7 @@ export function renderManagement(this: PlayPodApp) {
       picker.open = false;
       picker.querySelector("summary")?.focus();
     }
-    this.feedFilter = id;
-    this.offset = 0;
-    this.highlightedEpisode = null;
-    await this.loadManagement();
+    this.changeLibrary({ feedFilter: id });
   };
   const podcasts = () =>
     html`<nav class="podcast-list" aria-label=${t("Sammlungen")}>
@@ -52,13 +64,9 @@ export function renderManagement(this: PlayPodApp) {
         aria-label=${t("Sammlung oder Episode suchen")}
         .value=${this.query}
         @input=${(ev: Event) => {
-          this.query = (ev.target as HTMLInputElement).value;
-          this.feedFilter = null;
-          this.offset = 0;
-          clearTimeout(this.searchTimer);
-          this.searchTimer = window.setTimeout(
-            () => void this.loadManagement(),
-            200,
+          this.changeLibrary(
+            { query: (ev.target as HTMLInputElement).value, feedFilter: null },
+            true,
           );
         }}
       />
@@ -86,17 +94,22 @@ export function renderManagement(this: PlayPodApp) {
           ${this.button("refresh", t("Alle aktualisieren"), "refresh")}
         </div>
         ${podcasts()}
-        <details class="podcast-picker">
-          <summary>
-            ${selected ? this.cover(selected) : icon("library")}
-            <span class="podcast-name"
-              ><small>${t("Sammlung auswählen")}</small
-              ><strong>${selected?.title || t("Alle Sammlungen")}</strong></span
-            >
-            <span class="picker-chevron" aria-hidden="true">⌄</span>
-          </summary>
-          ${podcasts()}
-        </details>
+        <div class="mobile-collection-tools">
+          <details class="podcast-picker">
+            <summary>
+              ${selected ? this.cover(selected) : icon("library")}
+              <span class="podcast-name"
+                ><small>${t("Sammlung auswählen")}</small
+                ><strong
+                  >${selected?.title || t("Alle Sammlungen")}</strong
+                ></span
+              >
+              <span class="picker-chevron" aria-hidden="true">⌄</span>
+            </summary>
+            ${podcasts()}
+          </details>
+          ${this.button("refresh", t("Alle aktualisieren"), "refresh")}
+        </div>
       </aside>
       <article
         class="library-episodes anchored-section"
@@ -107,32 +120,30 @@ export function renderManagement(this: PlayPodApp) {
           <div>
             <h2>${selected?.title || t("Episoden")}</h2>
             <p class="muted small">
-              ${countText(this.total, "{count} Episode", "{count} Episoden")}
+              ${ready ? countText(this.total, "{count} Episode", "{count} Episoden") : nothing}
             </p>
           </div>
           ${selected ? feedActions.call(this, selected) : html`<button class="ghost small" data-action="cleanup">${t("Quellen prüfen")}</button>`}
         </div>
         ${selected?.error ? html`<p class="notice error-tag">${localizeMessage(selected.error)}</p>` : nothing}
         ${selected?.import_status && !selected.error && !selected.episode_count ? html`<p class="notice" role="status">${t("YouTube-Abgleich: {found} Einträge gefunden · {excluded} Shorts/aktive oder geplante Livestreams ausgeschlossen · {unavailable} nicht verfügbar · {initial_limit_skipped} durch Importgrenze ausgelassen.", selected.import_status)}</p>` : nothing}
+        <div class="library-context">
+          <span class="muted small"
+            >${t("Wiedergabeziel")}:
+            <strong
+              >${this.target === null ? t("Verbindung wird aufgebaut") : this.target === "browser" ? t("Dieser Browser") : "MPD"}</strong
+            ></span
+          >
+          ${this.query || this.feedFilter !== null || this.filter !== "all" ? html`<button class="ghost small" @click=${reset}>${t("Filter zurücksetzen")}</button>` : nothing}
+        </div>
         <div class="tabs" aria-label=${t("Episoden filtern")}>
-          ${[
-            ["all", t("Alle")],
-            ["marked", t("Für später")],
-            ["new", t("Ungehört")],
-            ["started", t("Angespielt")],
-            ["completed", t("Gehört")],
-            ["local", t("Lokale Medien")],
-            ["downloaded", t("Heruntergeladen")],
-            ["hidden", t("Ausgeblendet")],
-          ].map(
+          ${filters.map(
             ([value, label]) =>
               html`<button
                 class=${this.filter === value ? "active" : ""}
                 aria-pressed=${this.filter === value}
                 @click=${() => {
-                  this.filter = value;
-                  this.offset = 0;
-                  void this.loadManagement();
+                  this.changeLibrary({ filter: value });
                 }}
               >
                 ${label}
@@ -143,126 +154,164 @@ export function renderManagement(this: PlayPodApp) {
           >${t("Filter")}<select
             .value=${this.filter}
             @change=${(ev: Event) => {
-              this.filter = (ev.target as HTMLSelectElement).value;
-              this.offset = 0;
-              void this.loadManagement();
+              this.changeLibrary({
+                filter: (ev.target as HTMLSelectElement).value,
+              });
             }}
           >
-            ${[
-              ["all", t("Alle")],
-              ["marked", t("Für später")],
-              ["new", t("Ungehört")],
-              ["started", t("Angespielt")],
-              ["completed", t("Gehört")],
-              ["local", t("Lokale Medien")],
-              ["downloaded", t("Heruntergeladen")],
-              ["hidden", t("Ausgeblendet")],
-            ].map(
+            ${filters.map(
               ([value, label]) =>
-                html`<option value=${value}>${label}</option>`,
+                html`<option value=${value} .selected=${this.filter === value}>
+                  ${label}
+                </option>`,
             )}
           </select></label
         >
-        ${!this.managementLoaded ? html`<p class="notice" role="status">${t("Katalog wird geladen …")}</p>` : nothing}
-        ${repeat(
-          this.episodes,
-          (e) => e.id,
-          (e) =>
-            html`<article
-              class="episode-row anchored-section ${this.highlightedEpisode === e.id ? "episode-highlight" : ""}"
-              id=${`episode-${e.id}`}
-              tabindex="-1"
-            >
-              ${this.cover(e)}
-              <div class="item-text">
-                <p>
-                  ${e.source_type === "web" ? html`<span class="source-label">YouTube</span> · ` : nothing}${e.podcast}
-                  · ${date(e.published)} ·
-                  ${e.duration ? fmt(e.duration) : t("Dauer unbekannt")}
-                </p>
-                <h3>
-                  <button
-                    class="episode-title"
-                    data-action="details"
-                    data-id=${e.id}
-                  >
-                    ${e.title}
-                  </button>
-                </h3>
-                ${downloadInfo.call(this, e)}
-                <span class="episode-status"
-                  >${e.completed ? t("Gehört") : e.last_started ? t("Angespielt · ") + fmt(e.position) : t("Ungehört")}${this.state?.queue.some((q) => q.id === e.id) ? html` · ${t("In Warteschlange")}` : nothing}${e.availability === "unreachable" ? html` · <span class="error-tag">${t("Quelle nicht erreichbar")}</span>` : nothing}${e.local_source && !e.source_present ? html` · <span class="error-tag">${t("Datei fehlt")}</span>` : nothing}</span
+        ${
+          this.managementError
+            ? html`<div class="notice library-error" role="alert">
+                <span
+                  >${t("Bibliothek konnte nicht geladen werden.")}
+                  ${this.managementError}</span
                 >
-              </div>
-              <div class="episode-actions">
                 <button
-                  class=${"icon ghost " + (e.bookmarked ? "on" : "")}
-                  data-action="bookmark"
-                  data-id=${e.id}
-                  aria-label=${e.bookmarked ? t("Merker entfernen") : t("Für später merken")}
-                  aria-pressed=${!!e.bookmarked}
+                  class="ghost small"
+                  @click=${() => void this.loadManagement()}
                 >
-                  ${icon("bookmark")}
+                  ${t("Erneut versuchen")}
                 </button>
-                ${randomExclusionButton(e.id, e.title, e.random_excluded, this.busy)}
+              </div>`
+            : nothing
+        }
+        <div
+          class="library-results"
+          aria-busy=${this.managementLoading && !ready}
+        >
+          ${!ready && !this.managementError ? html`<p class="notice" role="status">${t("Katalog wird geladen …")}</p>` : nothing}
+          ${repeat(
+            ready ? this.episodes : [],
+            (e) => e.id,
+            (e) => {
+              const download = this.downloadFor(e.id);
+              const primary = episodePrimaryAction(e, download);
+              const needsDownload =
+                primary === "download" || primary === "pending";
+              const pending = primary === "pending";
+              const inQueue = queued.has(e.id);
+              return html`<article
+                class="episode-row anchored-section ${this.highlightedEpisode === e.id ? "episode-highlight" : ""}"
+                id=${`episode-${e.id}`}
+                tabindex="-1"
+              >
+                ${this.cover(e)}
+                <div class="item-text">
+                  <p>
+                    ${e.source_type === "web" ? html`<span class="source-label">YouTube</span> · ` : nothing}${e.podcast}
+                    · ${date(e.published)} ·
+                    ${e.duration ? fmt(e.duration) : t("Dauer unbekannt")}
+                  </p>
+                  <h3>
+                    <button
+                      class="episode-title"
+                      data-action="details"
+                      data-id=${e.id}
+                    >
+                      ${e.title}
+                    </button>
+                  </h3>
+                  ${downloadInfo.call(this, e)}
+                  <span class="episode-status"
+                    >${e.completed ? t("Gehört") : e.last_started ? t("Angespielt · ") + fmt(e.position) : t("Ungehört")}${inQueue ? html` · ${t("In Warteschlange")}` : nothing}${e.availability === "unreachable" ? html` · <span class="error-tag">${t("Quelle nicht erreichbar")}</span>` : nothing}${e.local_source && !e.source_present ? html` · <span class="error-tag">${t("Datei fehlt")}</span>` : nothing}</span
+                  >
+                </div>
+                <div class="episode-actions">
+                  <button
+                    class=${"icon ghost " + (e.bookmarked ? "on" : "")}
+                    data-action="bookmark"
+                    data-id=${e.id}
+                    aria-label=${e.bookmarked ? t("Merker entfernen") : t("Für später merken")}
+                    aria-pressed=${!!e.bookmarked}
+                    ?disabled=${this.busy}
+                  >
+                    ${icon("bookmark")}
+                  </button>
+                  ${randomExclusionButton(e.id, e.title, e.random_excluded, this.busy)}
+                  <button
+                    class="ghost"
+                    data-action="enqueue"
+                    data-id=${e.id}
+                    ?disabled=${this.busy || inQueue || !this.state}
+                    title=${inQueue ? t("In Warteschlange") : t("Anhängen")}
+                  >
+                    ${icon(inQueue ? "check" : "plus")}<span
+                      >${inQueue ? t("Angehängt") : t("Anhängen")}</span
+                    >
+                  </button>
+                  <button
+                    class="primary"
+                    data-action=${needsDownload ? "download" : "play"}
+                    data-id=${e.id}
+                    ?disabled=${this.busy || !this.state || (needsDownload && (!this.downloads.enabled || !this.downloads.ytdlp_enabled || pending))}
+                  >
+                    ${icon(needsDownload ? "download" : "play")}<span
+                      >${needsDownload ? (pending ? (download?.state === "running" ? t("Download läuft") : download?.state === "cancel_requested" ? t("Download wird abgebrochen …") : t("Download wartet")) : t("Herunterladen")) : primary === "resume" ? t("Fortsetzen") : t("Abspielen")}</span
+                    >
+                  </button>
+                  <details class="action-menu">
+                    <summary aria-label=${t("Weitere Aktionen")}>
+                      ${icon("more")}
+                    </summary>
+                    <div class="menu-items">
+                      <button
+                        class="ghost"
+                        data-action="details"
+                        data-id=${e.id}
+                      >
+                        ${t("Beschreibung ansehen")}
+                      </button>
+                      ${primary === "download" ? nothing : downloadButton.call(this, e)}
+                      ${e.feed_kind === "links" ? html`<button class="ghost danger" data-action="import-remove" data-id=${e.id}>${t("Import entfernen")}</button>` : nothing}
+                      ${e.feed_kind?.startsWith("yt_") ? html`<button class="ghost" data-action="hide-episode" data-id=${e.id}>${e.hidden ? t("Wieder einblenden") : t("Ausblenden")}</button>` : nothing}
+                      ${e.local_source && !e.url ? html`<button class="ghost danger" data-action="remove-local" data-id=${e.id}>${t("Aus Katalog entfernen")}</button>` : nothing}
+                    </div>
+                  </details>
+                </div>
+              </article>`;
+            },
+          )}
+          ${
+            ready && !this.episodes.length
+              ? html`<div class="empty library-empty">
+                  <p>
+                    ${this.query ? t("Keine Podcasts oder Episoden zur Suche gefunden.") : !this.feeds.length && this.filter === "all" ? t("Deine Bibliothek ist noch leer.") : t("Keine Episoden für diesen Filter.")}
+                  </p>
+                  ${this.query || this.filter !== "all" || this.feedFilter !== null ? html`<button class="ghost" @click=${reset}>${t("Filter zurücksetzen")}</button>` : !this.feeds.length ? html`<button class="primary" data-action="feed-add">${icon("plus")}${t("Podcast hinzufügen")}</button>` : nothing}
+                </div>`
+              : nothing
+          }
+        </div>
+        ${
+          ready && this.total > PAGE_SIZE
+            ? html`<div class="row spread pagination">
                 <button
                   class="ghost"
-                  data-action="enqueue"
-                  data-id=${e.id}
-                  ?disabled=${this.busy}
+                  ?disabled=${this.offset === 0}
+                  @click=${() => void this.changeLibraryPage(Math.max(0, this.offset - PAGE_SIZE))}
                 >
-                  ${icon("plus")}<span>${t("Anhängen")}</span>
-                </button>
-                <button
-                  class="primary"
-                  data-action="play"
-                  data-id=${e.id}
-                  ?disabled=${this.busy || (e.source_type === "web" && this.downloadFor(e.id)?.state !== "ready")}
+                  ${t("Zurück")}</button
+                ><span class="muted small"
+                  >${this.total ? this.offset + 1 : 0}–${Math.min(this.offset + PAGE_SIZE, this.total)}
+                  ${t("von")} ${this.total}</span
+                ><button
+                  class="ghost"
+                  ?disabled=${this.offset + PAGE_SIZE >= this.total}
+                  @click=${() => void this.changeLibraryPage(this.offset + PAGE_SIZE)}
                 >
-                  ${icon("play")}<span>${t("Abspielen")}</span>
+                  ${t("Weitere")}
                 </button>
-                <details class="action-menu">
-                  <summary aria-label=${t("Weitere Aktionen")}>
-                    ${icon("more")}
-                  </summary>
-                  <div class="menu-items">
-                    <button class="ghost" data-action="details" data-id=${e.id}>
-                      ${t("Beschreibung ansehen")}
-                    </button>
-                    ${downloadButton.call(this, e)}
-                    ${e.feed_kind === "links" ? html`<button class="ghost danger" data-action="import-remove" data-id=${e.id}>${t("Import entfernen")}</button>` : nothing}
-                    ${e.feed_kind?.startsWith("yt_") ? html`<button class="ghost" data-action="hide-episode" data-id=${e.id}>${e.hidden ? t("Wieder einblenden") : t("Ausblenden")}</button>` : nothing}
-                    ${e.local_source && !e.url ? html`<button class="ghost danger" data-action="remove-local" data-id=${e.id}>${t("Aus Katalog entfernen")}</button>` : nothing}
-                  </div>
-                </details>
-              </div>
-            </article>`,
-        )}
-        ${this.managementLoaded && !this.episodes.length ? html`<div class="empty">${this.query ? t("Keine Podcasts oder Episoden zur Suche gefunden.") : t("Keine Episoden für diesen Filter.")}</div>` : nothing}
-        <div class="row spread pagination">
-          <button
-            class="ghost"
-            ?disabled=${this.offset === 0}
-            @click=${() => {
-              this.offset = Math.max(0, this.offset - PAGE_SIZE);
-              void this.loadManagement();
-            }}
-          >
-            ${t("Zurück")}</button
-          ><span class="muted small"
-            >${this.total ? this.offset + 1 : 0}–${Math.min(this.offset + PAGE_SIZE, this.total)}
-            ${t("von")} ${this.total}</span
-          ><button
-            class="ghost"
-            ?disabled=${this.offset + PAGE_SIZE >= this.total}
-            @click=${() => {
-              this.offset += PAGE_SIZE;
-              void this.loadManagement();
-            }}
-          >
-            ${t("Weitere")}
-          </button>
-        </div>
+              </div>`
+            : nothing
+        }
       </article>
     </div>
   </section>`;

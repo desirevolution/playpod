@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- R4: explizite MPD-/Browser-Zielwahl, Wiedergabe- und Timerzustände auch bei Pause, Download-Wartezeit und Ansagen sichtbar; Mini-Player bleibt bei aktiver Warteschlange bzw. Timer zugänglich.
+- R4: Bibliothek mit Lade-/Fehlerzustand und Wiederholung, veraltete Treffer werden bei Such-, Filter-, Seiten- und Sprachwechsel ausgeblendet. Filter zurücksetzen, letzte gültige Seite nach Löschungen, Fokus am Listenanfang nach Seitenwechsel.
+- R4: YouTube-Download als sichtbare Aktion, Fortsetzen und bereits angehängte Episoden eindeutig beschriftet; mobile Aktualisierung aller Sammlungen, überarbeitete kleine Bedienelemente, korrigiertes Ziehen der Warteschlange in beide Richtungen. Keine Änderung an REST, Schema oder Wiedergabelogik.
 - R3: Player in Zustands-/Timerlogik, Warteschlangenspeicher und Ansage-/TTS-Verarbeitung aufgeteilt. Gemeinsame Zufallsauswahl für MPD und Browser; MPD-Wechsel bleiben im Player serialisiert.
 - R3: Typisierte Wiedergabebefehle statt virtueller REST-Pfade im Browser, separater MPD-REST-Adapter, HTTP-Client und Bibliotheksabfragen. Vereinheitlichte Migrationssicherungen, ungenutztes altes Lockfile entfernt; API und Schema 9 bleiben unverändert.
 - R1: konsistentes Python-Lockfile, gruppierte Dependabot-Updates und zusätzlicher `pip check` in CI; Lockfile kann mit `scripts/update-python-lock.sh` neu erzeugt werden.

@@ -25,7 +25,7 @@ import {
   type PlaybackController,
   type PlaybackCommand,
 } from "./playback";
-import { loadLibrary } from "./library";
+import { libraryKey, loadLibraryPage, type LibraryQuery } from "./library";
 import { BrowserPlayer } from "./browser-player";
 import { DisplayClock } from "./display-clock";
 import { Polling } from "./polling";
@@ -37,6 +37,7 @@ import { managementTarget } from "./activity";
 import { renderConfig } from "./views/config";
 import { renderDialog, feedForm, cleanupDialog } from "./views/dialogs";
 import { LitElement, html, nothing, type PropertyValues } from "lit";
+import { keyed } from "lit/directives/keyed.js";
 import { registerPwa } from "./pwa";
 import "./styles.css";
 
@@ -51,7 +52,9 @@ export class PlayPodApp extends LitElement {
     feeds: { state: true },
     episodes: { state: true },
     total: { state: true },
-    managementLoaded: { state: true },
+    managementKey: { state: true },
+    managementError: { state: true },
+    managementLoading: { state: true },
     view: { state: true },
     filter: { state: true },
     feedFilter: { state: true },
@@ -65,6 +68,7 @@ export class PlayPodApp extends LitElement {
     configError: { state: true },
     jobsError: { state: true },
     busy: { state: true },
+    pendingCommands: { state: true },
     seekDraft: { state: true },
     volumeDraft: { state: true },
     offset: { state: true },
@@ -97,7 +101,9 @@ export class PlayPodApp extends LitElement {
   feeds: Feed[] = [];
   episodes: Episode[] = [];
   total = 0;
-  managementLoaded = false;
+  managementKey = "";
+  managementError = "";
+  managementLoading = false;
   view = "player";
   filter = "all";
   feedFilter: number | null = null;
@@ -261,6 +267,10 @@ export class PlayPodApp extends LitElement {
   }
   onRoute = () => {
     this.view = this.route();
+    clearTimeout(this.searchTimer);
+    this.sequence++;
+    this.managementLoading = false;
+    this.managementError = "";
     this.offset = 0;
     this.highlightedEpisode = null;
     void this.openManagementTarget();
@@ -472,7 +482,11 @@ export class PlayPodApp extends LitElement {
         }
       }),
       ...(this.view === "management"
-        ? [run("library", 30000, () => this.loadManagement())]
+        ? [
+            run("library", 30000, async () => {
+              await this.loadManagement();
+            }),
+          ]
         : []),
       run("activity-status", 30000, () => this.loadActivityStatus()),
       ...(this.view === "activity"
@@ -493,29 +507,77 @@ export class PlayPodApp extends LitElement {
         : []),
     ]);
   }
-  async loadManagement() {
-    if (this.view !== "management") return;
+  get libraryQuery(): LibraryQuery {
+    return {
+      query: this.query,
+      filter: this.filter,
+      offset: this.offset,
+      feedId: this.feedFilter,
+      language: getLocale(),
+    };
+  }
+  get libraryReady() {
+    return this.managementKey === libraryKey(this.libraryQuery);
+  }
+  changeLibrary(
+    patch: Partial<
+      Pick<PlayPodApp, "query" | "filter" | "feedFilter" | "offset">
+    >,
+    debounce = false,
+  ) {
+    clearTimeout(this.searchTimer);
+    this.sequence++;
+    Object.assign(this, { offset: 0, highlightedEpisode: null, ...patch });
+    this.managementError = "";
+    this.managementLoading = true;
+    if (debounce) {
+      this.searchTimer = window.setTimeout(
+        () => void this.loadManagement(),
+        200,
+      );
+      return;
+    }
+    void this.loadManagement();
+  }
+  async changeLibraryPage(offset: number) {
+    clearTimeout(this.searchTimer);
+    this.offset = offset;
+    this.highlightedEpisode = null;
+    if (await this.loadManagement()) await this.focusSection("episode-list");
+  }
+  async loadManagement(): Promise<boolean> {
+    if (this.view !== "management") return false;
+    clearTimeout(this.searchTimer);
     const seq = ++this.sequence;
     const epoch = this.commandEpoch;
+    const query = this.libraryQuery;
+    const key = libraryKey(query);
+    const current = () =>
+      seq === this.sequence &&
+      epoch === this.commandEpoch &&
+      this.view === "management" &&
+      key === libraryKey(this.libraryQuery);
+    this.managementLoading = true;
+    this.managementError = "";
     try {
-      const result = await loadLibrary(
+      const result = await loadLibraryPage(
         (path, method, body) => this.api(path, method, body),
-        {
-          query: this.query,
-          filter: this.filter,
-          offset: this.offset,
-          feedId: this.feedFilter,
-          language: getLocale(),
-        },
+        query,
+        current,
       );
-      if (seq === this.sequence && epoch === this.commandEpoch) {
-        this.feeds = result.feeds;
-        this.episodes = result.items;
-        this.total = result.total;
-        this.managementLoaded = true;
-      }
+      if (!current()) return false;
+      this.offset = result.offset;
+      this.feeds = result.feeds;
+      this.episodes = result.items;
+      this.total = result.total;
+      this.managementKey = result.key;
+      return true;
     } catch (e) {
-      this.notify((e as Error).message);
+      if (current())
+        this.managementError = localizeMessage((e as Error).message);
+      return false;
+    } finally {
+      if (seq === this.sequence) this.managementLoading = false;
     }
   }
   setActivityFilter(value: string) {
@@ -728,7 +790,7 @@ export class PlayPodApp extends LitElement {
           .slice(0, 2)
           .map((word) => word[0].toLocaleUpperCase())
           .join("")}</strong
-      >${cover ? html`<img src=${cover} alt="" loading="lazy" @error=${(e: Event) => (e.currentTarget as HTMLImageElement).remove()} />` : nothing}
+      >${cover ? keyed(cover, html`<img src=${cover} alt="" loading=${big ? "eager" : "lazy"} @error=${(e: Event) => ((e.currentTarget as HTMLImageElement).hidden = true)} />`) : nothing}
     </div>`;
   }
   async action(action: string, id?: number) {
@@ -903,7 +965,11 @@ export class PlayPodApp extends LitElement {
       },
     );
     if (!b || b.disabled) return;
-    b.closest(".action-menu")?.removeAttribute("open");
+    const menu = b.closest<HTMLDetailsElement>(".action-menu");
+    if (menu) {
+      menu.open = false;
+      menu.querySelector<HTMLElement>("summary")?.focus();
+    }
     const action = b.dataset.action!,
       id = Number(b.dataset.id) || undefined;
     if (action === "random-excluded" && id) {
@@ -1221,7 +1287,7 @@ export class PlayPodApp extends LitElement {
         </header>
         ${this.connectionError ? html`<div class="error-banner" role="alert">${localizeMessage(this.connectionError)}</div>` : nothing}${state?.error ? html`<div class="error-banner" role="alert">${localizeMessage(state.error)}</div>` : nothing}${this.view === "player" ? this.renderPlayer() : this.view === "management" ? this.renderManagement() : this.view === "activity" ? renderActivity.call(this) : this.renderConfig()}
       </main>
-      ${this.view !== "player" && state?.current ? this.mini() : nothing}${this.nav(true)}${this.message ? html`<div class="toast" role="status">${localizeMessage(this.message)}</div>` : nothing}${this.renderDialog()}
+      ${this.view !== "player" && state && (state.current || state.phase === "announcement" || state.waiting_download || state.queue.length || state.timer.enabled) ? this.mini() : nothing}${this.nav(true)}${this.message ? html`<div class="toast" role="status">${localizeMessage(this.message)}</div>` : nothing}${this.renderDialog()}
     </div>`;
   }
   renderPlayer() {

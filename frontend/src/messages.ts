@@ -1,5 +1,15 @@
 // German source messages are lookup keys; keep placeholders identical in all languages.
 export const english: Record<string, string> = {
+  Wiedergabeziel: "Playback target",
+  "Filter zurücksetzen": "Reset filters",
+  "Bibliothek konnte nicht geladen werden.": "The library could not be loaded.",
+  "Deine Bibliothek ist noch leer.": "Your library is empty.",
+  Angehängt: "Queued",
+  "unbekannte Dauer": "unknown duration",
+  "Pausiert für Ansage": "Paused for announcement",
+  "Start nach Ansage": "Starts after announcement",
+  "Timer abgelaufen": "Timer expired",
+  "Wiedergabe nicht verfügbar": "Playback unavailable",
   "YouTube-Details werden geladen …": "Loading YouTube details …",
   "YouTube-Details konnten nicht geladen werden.":
     "YouTube details could not be loaded.",

@@ -27,6 +27,8 @@ export const icon = (name: string) => {
     activity: "M4 5h16M4 12h16M4 19h16M8 3v4m0 3v4m0 3v4",
     config: "M4 7h16M4 17h16M9 4v6m7 4v6",
     plus: "M12 5v14M5 12h14",
+    check: "m5 12 4 4L19 6",
+    download: "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4",
     up: "m6 14 6-6 6 6",
     down: "m6 10 6 6 6-6",
     close: "m6 6 12 12M6 18 18 6",
@@ -60,6 +62,7 @@ export function randomExclusionButton(
     data-action="random-excluded"
     data-id=${id}
     data-value=${!excluded}
+    aria-pressed=${excluded}
     aria-label=${label}
     title=${label}
     ?disabled=${disabled}
