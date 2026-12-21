@@ -19,7 +19,7 @@ requests==2.34.2
 starlette==1.10.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
-urllib3==2.8.0
+urllib3==2.8.1
 uvicorn==0.54.0
 webencodings==0.6.1
 mutagen==1.48.1
