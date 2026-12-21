@@ -62,6 +62,9 @@ Publishing the workflow files alone does not publish an image. See [release inst
 | `MQTT_TOPIC` | `podplayer/status`; retained `play`, `pause`, `stop`, `error` |
 | `TTS_AUDIO_URL` | Optional endpoint returning an audio URL for playback through MPD; see [Node-RED](NODE-RED.md) |
 | `TTS_TIMEOUT_SECONDS` | `10`; timeout while requesting announcement audio |
+| `TTS_TRANSITION_DELAY_MS` | `0`; experimental delay after a naturally ended title announcement, before the podcast starts (0–10000 ms) |
+| `MPD_QUEUE_CLEANUP_DELAY_MS` | `0`; experimental delay of old MPD queue entry deletion after the title-to-podcast start (0–10000 ms) |
+| `PLAYBACK_DIAGNOSTICS` | `false`; log title handoff, MPD commands and playback samples (also enabled by either nonzero experimental delay) |
 | `TTS_PLAYBACK_TIMEOUT_SECONDS` | `120`; fallback minimum for active announcement time, automatically increased for long text or known MPD audio duration (up to 1 h of automatic extension) |
 | `RSS_INTERVAL_SECONDS` | `3600`, minimum `60` |
 | `MEDIA_BASE_URL` | PlayPod URL reachable by MPD for local media/downloads; browser playback does not need it |
@@ -162,3 +165,35 @@ Database schema 9 prevents automatic reuse of deleted feed and episode IDs while
 Player polling remains at 2 seconds, as does polling for active downloads/jobs. Idle data is refreshed less often (downloads 30s, jobs 20s, configuration 60s, library/activity 30s); commands immediately refresh. Jobs older than 90 days are periodically pruned, except running jobs, the latest 20 and scheduler references.
 
 Use `sh scripts/update-python-lock.sh` (uv) to resolve direct/transitive Python dependencies together, then run `pip check` and tests.
+
+
+### Diagnosing short audio gaps after title announcements
+
+Keep the MPD/Snapcast settings constant while testing. Set
+`PLAYBACK_DIAGNOSTICS=true` and recreate the PlayPod container after each .env change.
+Compare several starts per configuration (the delays apply only to naturally ended
+title announcements, not custom announcements or manually skipped titles):
+
+| Test | TTS_TRANSITION_DELAY_MS | MPD_QUEUE_CLEANUP_DELAY_MS |
+| --- | ---: | ---: |
+| Baseline | 0 | 0 |
+| Delay before podcast | 500 | 0 |
+| Delay queue cleanup | 0 | 2000 |
+| Both | 500 | 2000 |
+
+```sh
+docker compose up -d --force-recreate playpod
+docker compose logs -f --timestamps playpod | grep --line-buffered playback-diag
+```
+
+Look for `title_ended`, `handoff_delay_started`, `handoff_delay_elapsed`,
+`mpd_added`, `mpd_selected`, `cleanup_scheduled`, `cleanup_done`,
+`podcast_play_observed`, and `podcast_sample` (target offsets 250, 500, 1000,
+2000 and 3000 ms from the MPD start request; actual offsets are logged).
+The queue-cleanup experiment temporarily retains the old tracks; if playback or
+the playlist changed, cleanup may be skipped and the next regular start removes
+the old entries. A new PlayPod start cancels pending cleanup. Pause cancels
+the artificial handoff wait; Play resumes the pending episode, and Next
+skips the wait. The waiting state is runtime-only. MPD elapsed time is not an
+audio capture: continuous elapsed time cannot rule out a FIFO/Snapcast gap.
+Disable both delays and diagnostics to return to the normal path.

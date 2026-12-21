@@ -14,9 +14,16 @@ MPD_RECONCILE_SECONDS = 30
 
 
 class Player:
-    def __init__(self, db, mpd, notifications, clock=time.time, media=None):
+    def __init__(self, db, mpd, notifications, clock=time.time, media=None, *,
+                 tts_transition_delay_ms=0, mpd_queue_cleanup_delay_ms=0, playback_diagnostics=False):
         self.db, self.mpd, self.notifications, self.clock = db, mpd, notifications, clock
         self.media = media
+        self.tts_transition_delay_ms = tts_transition_delay_ms
+        self.mpd_queue_cleanup_delay_ms = mpd_queue_cleanup_delay_ms
+        self.playback_diagnostics = bool(playback_diagnostics or tts_transition_delay_ms or mpd_queue_cleanup_delay_ms)
+        self.title_handoff_due = None
+        self.title_handoff_song_id = None
+        self.playback_probe = None
         self.lock = ReentrantPlayerLock()
         self.runtime = PlaybackState(db, lambda: self.clock())
         self.sleep_timer = SleepTimer(self.runtime.saved, lambda: self.clock())
@@ -72,6 +79,31 @@ class Player:
 
     def _invalidate_tts(self):
         self.speech.invalidate()
+        self._cancel_title_handoff('new_intent')
+        self.playback_probe = None
+
+    def _cancel_title_handoff(self, reason):
+        if self.title_handoff_due is not None:
+            log.info('playback-diag handoff_cancelled reason=%s', reason)
+        self.title_handoff_due = None
+        self.title_handoff_song_id = None
+
+    def _observe_playback_probe(self, status, song):
+        if self.playback_probe is None:
+            return
+        started, expected_id, offsets = self.playback_probe
+        if song.get('id') != expected_id:
+            self.playback_probe = None
+            return
+        now = time.monotonic()
+        if now >= started + offsets[0]:
+            log.info('playback-diag podcast_sample song_id=%s since_start_ms=%.1f state=%s elapsed_s=%.3f duration_s=%.3f mpd_error=%s',
+                     expected_id, (now - started) * 1000, status['state'], status['elapsed'],
+                     status['duration'], bool(status['mpd_error']))
+            while offsets and now >= started + offsets[0]:
+                offsets.pop(0)
+            if not offsets:
+                self.playback_probe = None
 
     def _request_tts(self, text):
         return self.speech.request(text)
@@ -234,6 +266,7 @@ class Player:
         with self.lock:
             try:
                 status, song = self._read()
+                self._observe_playback_probe(status, song)
                 if self._sync_download(status, song):
                     return
                 if self.saved.get("intro") and self._sync_intro(status, song):
@@ -297,6 +330,8 @@ class Player:
                 self.previous_elapsed = self.status["elapsed"]
                 self.previous_duration = self.status["duration"]
             except Exception as exc:
+                self._cancel_title_handoff('mpd_read_failed')
+                self.playback_probe = None
                 self.status["state"] = "error"
                 self.error = str(exc) if isinstance(exc, PlayerError) else "MPD nicht erreichbar oder Befehl fehlgeschlagen"
                 log.warning("MPD-Abgleich oder Wiedergabeübergang fehlgeschlagen", exc_info=True)
@@ -331,7 +366,7 @@ class Player:
         self.persist()
         return True
 
-    def start_episode(self, episode_id, from_start=False, *, announce=True, position_override=None, restart_timer=False, freeze_timer=False):
+    def start_episode(self, episode_id, from_start=False, *, announce=True, position_override=None, restart_timer=False, freeze_timer=False, title_handoff=False):
         with self.lock:
             self._invalidate_tts()
             if self.saved.get('intro', {}).get('kind') in ('mode', 'custom'):
@@ -384,7 +419,9 @@ class Player:
                 self.persist()
                 return
             def start_source(url, at=None):
-                song_id = self.mpd.start(url, position if at is None else at)
+                options = {'cleanup_delay_ms': self.mpd_queue_cleanup_delay_ms} if title_handoff and self.mpd_queue_cleanup_delay_ms else {}
+                started = time.monotonic()
+                song_id = self.mpd.start(url, position if at is None else at, **options)
                 status, song = self._read()
                 # MPD may still be buffering. Do not mark started before observing play.
                 end = time.monotonic() + 2
@@ -393,6 +430,11 @@ class Player:
                     status, song = self._read()
                 if status["state"] != "play" or status["mpd_error"]:
                     raise PlayerError("MPD konnte die Episode nicht starten")
+                if title_handoff and self.playback_diagnostics:
+                    log.info('playback-diag podcast_play_observed song_id=%s since_start_ms=%.1f elapsed_s=%.3f',
+                             song_id, (time.monotonic() - started) * 1000, status['elapsed'])
+                    self.playback_probe = (started, song_id, [.25, .5, 1, 2, 3])
+                    self.monitor_wake.set()
                 return song_id, status, song
 
             if audio_url:
@@ -460,7 +502,9 @@ class Player:
             # Complete it instead of mistaking our own selection for an external change.
             self._finish_announcement()
             return True
-        if file and file != intro['url']:
+        if file and (file != intro['url'] or (self.title_handoff_due is not None
+                     and song.get('id') and song['id'] != self.title_handoff_song_id)):
+            self._cancel_title_handoff('external_source')
             # Another MPD client selected a source. Cancel the pending transition.
             if intro.get('kind') in ('mode', 'custom'):
                 if intro.get('kind') == 'custom':
@@ -489,6 +533,20 @@ class Player:
             intro['timeout_at'] = None
         if self.status['state'] == 'pause' and self.saved['deadline'] is not None:
             self._freeze()
+        if self.title_handoff_due is not None:
+            if expired or status['state'] != 'stop' or status['mpd_error'] or (
+                    song.get('id') and song['id'] != self.title_handoff_song_id):
+                self._cancel_title_handoff('mpd_state_changed_or_timer_expired')
+            elif self.stop_event.is_set():
+                self._cancel_title_handoff('shutdown')
+                return True
+            elif time.monotonic() >= self.title_handoff_due:
+                log.info('playback-diag handoff_delay_elapsed delay_ms=%d', self.tts_transition_delay_ms)
+                self.title_handoff_due = self.title_handoff_song_id = None
+                self._finish_intro(title_handoff=True)
+                return True
+            else:
+                return True
         if status['mpd_error'] and not expired:
             if intro.get('kind') == 'custom':
                 self._end_announcement_job(intro.get('announcement_id'), 'failed', 'MPD konnte die Ansage nicht abspielen')
@@ -509,14 +567,26 @@ class Player:
                 self._finish_intro()
                 return True
         if ended and not expired:
-            self._finish_intro()
+            title = intro.get('kind', 'title') == 'title'
+            if title and self.playback_diagnostics:
+                log.info('playback-diag title_ended song_id=%s previous_elapsed_s=%.3f duration_s=%.3f',
+                         song.get('id', self.saved.get('song_id')), self.previous_elapsed, self.previous_duration)
+            if title and self.tts_transition_delay_ms:
+                self.title_handoff_due = time.monotonic() + self.tts_transition_delay_ms / 1000
+                self.title_handoff_song_id = song.get('id') or self.saved.get('song_id')
+                self.previous_state = 'stop'
+                self.persist()
+                self.monitor_wake.set()
+                log.info('playback-diag handoff_delay_started delay_ms=%d', self.tts_transition_delay_ms)
+            else:
+                self._finish_intro(title_handoff=title)
             return True
         self.previous_state = self.status['state']
         self.previous_elapsed, self.previous_duration = status['elapsed'], status['duration']
         self.persist()
         return True
 
-    def _finish_intro(self):
+    def _finish_intro(self, *, title_handoff=False):
         intro = self.saved['intro']
         if intro.get('kind') in ('mode', 'custom'):
             self._finish_announcement()
@@ -531,7 +601,7 @@ class Player:
         self.persist()
         try:
             self.start_episode(intro['episode_id'], announce=False, position_override=intro['position'],
-                               restart_timer=intro.get('restart_timer', False))
+                               restart_timer=intro.get('restart_timer', False), title_handoff=title_handoff)
         except MPDUnavailable:
             raise
         except PlayerError:
@@ -661,14 +731,15 @@ class Player:
             self.sync()
             self._require_mpd()
             if action == 'normal':
-                if self.status['state'] == 'play':
+                if self.status['state'] == 'play' or self.title_handoff_due is not None:
                     self.pause()
                 self.timer(0)
                 self.saved['when_queue_empty'] = 'stop'
                 self.persist()
                 return
             sleep = action == 'sleep'
-            starts = sleep or action in ('episode', 'next') or (action in ('play', 'toggle') and self.status['state'] != 'play')
+            toggles_pause = action == 'toggle' and self.title_handoff_due is not None
+            starts = sleep or action in ('episode', 'next') or (action in ('play', 'toggle') and self.status['state'] != 'play' and not toggles_pause)
             timer_keys = ('timer_seconds', 'remaining', 'deadline', 'preset_pending', 'when_queue_empty')
             before = {k: self.saved[k] for k in timer_keys if k in self.saved}
             if starts and (timer == 'default' or sleep):
@@ -682,7 +753,7 @@ class Player:
                 elif action == 'episode':
                     self.start_episode(episode_id, from_start, restart_timer=True)
                 elif action in ('play', 'toggle'):
-                    if action == 'toggle' and self.status['state'] == 'play':
+                    if action == 'toggle' and (self.status['state'] == 'play' or self.title_handoff_due is not None):
                         self.pause()
                     else:
                         self.play(restart_timer=timer != 'preserve' or (self.saved['timer_seconds'] > 0 and self.remaining() <= 0))
@@ -753,7 +824,14 @@ class Player:
 
     def pause(self):
         with self.lock:
+            pending = self.title_handoff_due is not None
             self._invalidate_tts()
+            if pending:
+                # The title has ended; there is no playing MPD song to pause.
+                self._freeze()
+                self.persist()
+                self.notifications.publish('stop')
+                return
             self.mpd.call("pause", 1)
             self.sync()
             self._checkpoint()
@@ -761,11 +839,12 @@ class Player:
     def toggle(self):
         with self.lock:
             self.sync()
-            self.pause() if self.status["state"] == "play" else self.play()
+            self.pause() if self.status["state"] == "play" or self.title_handoff_due is not None else self.play()
 
     def seek(self, position):
         with self.lock:
-            self._invalidate_tts()
+            if self.title_handoff_due is None:
+                self._invalidate_tts()
             if self.saved.get('intro'):
                 intro = self.saved['intro']
                 if intro.get('kind') in ('mode', 'custom') and not intro['resume']['song']:
@@ -1072,14 +1151,21 @@ class Player:
                     timeout = intro.get('timeout_at')
                     due = ((deadline is not None and self.clock() >= deadline)
                            or (timeout is not None and self.clock() >= timeout))
-                    if changed or due or intro.get('restoring') or time.monotonic() >= next_sync:
+                    now = time.monotonic()
+                    probe_due = (self.playback_probe[0] + self.playback_probe[2][0]
+                                 if self.playback_probe else float('inf'))
+                    handoff_due = self.title_handoff_due if self.title_handoff_due is not None else float('inf')
+                    if changed or due or intro.get('restoring') or now >= min(next_sync, probe_due, handoff_due):
                         self.sync()
                         next_sync = time.monotonic() + (MPD_RECONCILE_SECONDS if events else 1)
                     elif self.clock() - self.last_checkpoint >= 5:
                         self._checkpoint(estimate=True)
                         self.last_checkpoint = self.clock()
-                # Local clock tick only; no MPD request without event/deadline.
-                self.monitor_wake.wait(max(0, min(1, next_sync - time.monotonic())))
+                    next_wake = min(next_sync,
+                                    self.title_handoff_due if self.title_handoff_due is not None else float('inf'),
+                                    self.playback_probe[0] + self.playback_probe[2][0] if self.playback_probe else float('inf'))
+                # Local clock tick only; no MPD request without event/deadline/probe.
+                self.monitor_wake.wait(max(0, min(1, next_wake - time.monotonic())))
         self.thread = threading.Thread(target=loop, daemon=True)
         self.thread.start()
 

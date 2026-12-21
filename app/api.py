@@ -45,7 +45,10 @@ def create_app(settings=None, *, mpd=None, notifications=None, background=True):
     media = MediaLibrary(db, settings)
     downloads = Downloads(db, settings)
     media.downloads = downloads
-    player = Player(db, mpd, notifications, media=media)
+    player = Player(db, mpd, notifications, media=media,
+                    tts_transition_delay_ms=settings.tts_transition_delay_ms,
+                    mpd_queue_cleanup_delay_ms=settings.mpd_queue_cleanup_delay_ms,
+                    playback_diagnostics=settings.playback_diagnostics)
     downloads.on_change = player.monitor_wake.set
     youtube = YouTubeCatalog(db, downloads, player)
     jobs = FeedJobs(db, settings.refresh_seconds, media=media, youtube=youtube)

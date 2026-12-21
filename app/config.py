@@ -17,6 +17,9 @@ class Settings:
     tts_timeout_seconds: float = 10
     tts_audio_url: str = ""
     tts_playback_timeout_seconds: float = 120
+    tts_transition_delay_ms: int = 0
+    mpd_queue_cleanup_delay_ms: int = 0
+    playback_diagnostics: bool = False
     refresh_seconds: int = 3600
     static_dir: str = str(Path(__file__).parent.parent / "frontend" / "dist")
     media_base_url: str = ""
@@ -43,6 +46,9 @@ class Settings:
             tts_audio_url=os.getenv("TTS_AUDIO_URL", ""),
             tts_playback_timeout_seconds=max(1, float(os.getenv("TTS_PLAYBACK_TIMEOUT_SECONDS", "120"))),
             tts_timeout_seconds=max(.1, min(20, float(os.getenv("TTS_TIMEOUT_SECONDS", "10")))),
+            tts_transition_delay_ms=max(0, min(10000, int(os.getenv("TTS_TRANSITION_DELAY_MS", "0")))),
+            mpd_queue_cleanup_delay_ms=max(0, min(10000, int(os.getenv("MPD_QUEUE_CLEANUP_DELAY_MS", "0")))),
+            playback_diagnostics=os.getenv("PLAYBACK_DIAGNOSTICS", "false").lower() in ("true", "1", "yes"),
             refresh_seconds=max(60, int(os.getenv("RSS_INTERVAL_SECONDS", "3600"))),
             static_dir=os.getenv("STATIC_DIR", cls.static_dir),
             media_base_url=os.getenv("MEDIA_BASE_URL", ""),

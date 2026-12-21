@@ -3,6 +3,7 @@ import logging
 import os
 import socket
 import threading
+import time
 from urllib.parse import urlsplit
 import requests
 from mpd import MPDClient, ConnectionError as MPDConnectionError
@@ -20,6 +21,8 @@ class MPD:
         self.event_client = None
         self.event_stop = threading.Event()
         self.event_thread = None
+        self.cleanup_timer = None
+        self.cleanup_generation = 0
 
     @staticmethod
     def _disconnect(client):
@@ -122,6 +125,7 @@ class MPD:
         if self.event_thread:
             self.event_thread.join(timeout=6)
         with self.lock:
+            self._cancel_cleanup()
             self._disconnect(self.client)
             self.client = None
 
@@ -129,14 +133,58 @@ class MPD:
         with self.connection() as c:
             return getattr(c, name)(*args)
 
-    def start(self, url, position=0, *, paused=False):
+    def _cancel_cleanup(self):
+        self.cleanup_generation += 1
+        if self.cleanup_timer is not None:
+            self.cleanup_timer.cancel()
+            self.cleanup_timer = None
+
+    def _defer_cleanup(self, song_id, playlist, delay_ms, started):
+        generation = self.cleanup_generation
+        expected = tuple(song['id'] for song in playlist)
+        old_ids = [id_ for id_ in expected if id_ != song_id]
+
+        def cleanup():
+            with self.lock:
+                if generation != self.cleanup_generation or self.event_stop.is_set():
+                    return
+                self.cleanup_timer = None
+                try:
+                    with self.connection() as c:
+                        status, song = c.status(), c.currentsong()
+                        actual = tuple(item['id'] for item in c.playlistinfo())
+                        if (song.get('id') != song_id or status.get('state') not in ('play', 'pause')
+                                or actual != expected):
+                            log.info('playback-diag cleanup_skipped song_id=%s reason=source_or_queue_changed', song_id)
+                            return
+                        for id_ in old_ids:
+                            c.deleteid(id_)
+                        log.info('playback-diag cleanup_done song_id=%s count=%d since_start_ms=%.1f',
+                                 song_id, len(old_ids), (time.monotonic() - started) * 1000)
+                except Exception as exc:
+                    log.warning('playback-diag cleanup_failed song_id=%s type=%s', song_id, type(exc).__name__)
+
+        if old_ids:
+            self.cleanup_timer = threading.Timer(delay_ms / 1000, cleanup)
+            self.cleanup_timer.daemon = True
+            self.cleanup_timer.start()
+        log.info('playback-diag cleanup_scheduled song_id=%s count=%d delay_ms=%d', song_id, len(old_ids), delay_ms)
+
+    def start(self, url, position=0, *, paused=False, cleanup_delay_ms=0):
         # App owns the MPD queue; do not let MPD's repeat/random defeat its queue/timer.
+        diagnostics = (self.settings.playback_diagnostics or self.settings.tts_transition_delay_ms
+                       or self.settings.mpd_queue_cleanup_delay_ms or cleanup_delay_ms)
+        started = time.monotonic()
         with self.connection() as c:
+            self._cancel_cleanup()
             c.clearerror()
             c.repeat(0)
             c.random(0)
             c.single(1)
             song_id = c.addid(url)
+            if diagnostics:
+                log.info('playback-diag mpd_added song_id=%s since_start_ms=%.1f',
+                         song_id, (time.monotonic() - started) * 1000)
             if position > 0 or paused:
                 # seekid selects the song at the target offset. Playing first would
                 # send the beginning of the podcast to the audio output before the seek.
@@ -150,9 +198,21 @@ class MPD:
             else:
                 c.playid(song_id)
             # Keep only the active song after a confirmed add/play, not before add succeeds.
-            for song in c.playlistinfo():
-                if song.get("id") != str(song_id):
-                    c.deleteid(song["id"])
+            if diagnostics:
+                log.info('playback-diag mpd_selected song_id=%s since_start_ms=%.1f',
+                         song_id, (time.monotonic() - started) * 1000)
+            playlist = c.playlistinfo()
+            if cleanup_delay_ms:
+                self._defer_cleanup(str(song_id), playlist, cleanup_delay_ms, started)
+            else:
+                removed = 0
+                for song in playlist:
+                    if song.get("id") != str(song_id):
+                        c.deleteid(song["id"])
+                        removed += 1
+                if diagnostics:
+                    log.info('playback-diag cleanup_done song_id=%s count=%d since_start_ms=%.1f',
+                             song_id, removed, (time.monotonic() - started) * 1000)
             return str(song_id)
 
 
